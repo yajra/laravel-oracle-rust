@@ -102,14 +102,7 @@ impl OracleConfig {
     }
 
     fn aliased_table(&self, name: &str) -> Result<String> {
-        let (table, alias) = expression::alias(name);
-        let (table, alias) = if alias.is_none() {
-            table
-                .split_once(char::is_whitespace)
-                .map_or((table, None), |(name, alias)| (name, Some(alias.trim())))
-        } else {
-            (table, alias)
-        };
+        let (table, alias) = expression::table_alias(name);
         let mut sql = self.table_name(table)?;
         if let Some(alias) = alias {
             if alias.is_empty() {

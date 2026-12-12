@@ -3,6 +3,7 @@ use super::{
     ident,
 };
 use crate::Version;
+use std::collections::{BTreeSet, HashMap};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Aggregate {
@@ -49,6 +50,29 @@ struct Joining {
     lateral: bool,
 }
 
+impl Joining {
+    fn visit_columns(&self, visit: &mut dyn FnMut(&str)) {
+        if let Some(on) = &self.on {
+            on.visit_columns(visit);
+        }
+        if self.lateral
+            && let Some(sub) = &self.subquery
+        {
+            sub.visit_outer_columns(visit);
+        }
+    }
+}
+
+fn table_reference(table: &str) -> &str {
+    let (name, alias) = super::expression::table_alias(table);
+    alias.unwrap_or_else(|| name.rsplit('.').next().unwrap_or_default())
+}
+
+fn column_table(column: &str) -> Option<&str> {
+    let (table, _) = column.split("->").next()?.rsplit_once('.')?;
+    table.rsplit('.').next()
+}
+
 #[derive(Clone, Debug, Default)]
 pub(super) struct Select {
     pub table: String,
@@ -75,13 +99,97 @@ impl Select {
         }
     }
     pub(super) fn target_reference(&self) -> &str {
-        self.table
-            .split_whitespace()
-            .next_back()
-            .unwrap_or_default()
-            .rsplit('.')
-            .next()
-            .unwrap_or_default()
+        table_reference(&self.table)
+    }
+
+    /// A correlated subquery can refer to outer joins. Its own names shadow outer aliases.
+    pub(super) fn visit_outer_columns(&self, visit: &mut dyn FnMut(&str)) {
+        let mut outer = |column: &str| {
+            if let Some(table) = column_table(column)
+                && !self.target_reference().eq_ignore_ascii_case(table)
+                && !self
+                    .joins
+                    .iter()
+                    .any(|j| table_reference(&j.table).eq_ignore_ascii_case(table))
+            {
+                visit(column);
+            }
+        };
+        for column in self.columns.iter().chain(&self.groups) {
+            outer(alias(column).0);
+        }
+        for predicate in self.filters.iter().chain(&self.havings) {
+            predicate.visit_columns(&mut outer);
+        }
+        for join in &self.joins {
+            join.visit_columns(&mut outer);
+        }
+        for order in &self.orders {
+            if let Order::By(column, _) = order {
+                outer(&column.0);
+            }
+        }
+        if let Some((_, column)) = &self.group_limit {
+            outer(column);
+        }
+        for (_, union) in &self.unions {
+            union.visit_outer_columns(visit);
+        }
+    }
+
+    // Oracle requires every alias in an ON clause to be in scope. Order the joins
+    // before compiling any of their SQL so positional binds follow the same order.
+    fn ordered_joins(&self) -> Vec<&Joining> {
+        let joins = &self.joins;
+        if joins.len() < 2 {
+            return joins.iter().collect();
+        }
+        let mut aliases = HashMap::new();
+        for (i, join) in joins.iter().enumerate() {
+            aliases
+                .entry(table_reference(&join.table).to_uppercase())
+                .or_insert(i);
+        }
+        let mut dependents = vec![Vec::new(); joins.len()];
+        let mut pending = vec![0; joins.len()];
+        for (i, join) in joins.iter().enumerate() {
+            join.visit_columns(&mut |column| {
+                if let Some(table) = column_table(column)
+                    && let Some(&source) = aliases.get(&table.to_uppercase())
+                    && source != i
+                    && dependents[source].last() != Some(&i)
+                {
+                    dependents[source].push(i);
+                    pending[i] += 1;
+                }
+            });
+        }
+        if dependents
+            .iter()
+            .enumerate()
+            .all(|(source, users)| users.first().is_none_or(|&i| i > source))
+        {
+            return joins.iter().collect();
+        }
+        // Always take the earliest available join, including newly unblocked ones.
+        let mut ready = (0..joins.len())
+            .filter(|&i| pending[i] == 0)
+            .collect::<BTreeSet<_>>();
+        let mut sorted = Vec::with_capacity(joins.len());
+        while let Some(i) = ready.pop_first() {
+            sorted.push(&joins[i]);
+            for &next in &dependents[i] {
+                pending[next] -= 1;
+                if pending[next] == 0 {
+                    ready.insert(next);
+                }
+            }
+        }
+        if sorted.len() != joins.len() {
+            // A cycle has no valid ordering. Preserve the original SQL for diagnosis.
+            return joins.iter().collect();
+        }
+        sorted
     }
     #[cfg(feature = "oci")]
     pub(super) fn simple_table(&self) -> bool {
@@ -349,7 +457,7 @@ impl Compiler<'_> {
 
     pub(super) fn joins(&mut self, q: &Select) -> Result<String> {
         let mut sql = String::new();
-        for join in &q.joins {
+        for join in q.ordered_joins() {
             let kind = match join.kind {
                 Join::Left => "left",
                 Join::Right => "right",

@@ -78,6 +78,30 @@ pub struct Predicate {
     condition: Condition,
 }
 
+impl Predicate {
+    /// Only identifiers can introduce dependencies. Bound values may also contain dots.
+    pub(super) fn visit_columns(&self, visit: &mut dyn FnMut(&str)) {
+        match &self.condition {
+            Condition::Group(left, _, right) => {
+                left.visit_columns(visit);
+                right.visit_columns(visit);
+            }
+            Condition::Not(inner) => inner.visit_columns(visit),
+            Condition::CompareColumn(_, other) => {
+                visit(&self.name);
+                visit(&other.0);
+            }
+            Condition::Exists(q) | Condition::BetweenQuery(q, ..) => q.visit_outer_columns(visit),
+            Condition::InQuery(q) => {
+                visit(&self.name);
+                q.visit_outer_columns(visit);
+            }
+            Condition::In(values, _) if values.is_empty() => {}
+            _ => visit(&self.name),
+        }
+    }
+}
+
 impl BitAnd for Predicate {
     type Output = Self;
     fn bitand(self, other: Self) -> Self {
@@ -249,6 +273,23 @@ pub(super) fn alias(name: &str) -> (&str, Option<&str>) {
     } else {
         (name, None)
     }
+}
+
+/// A table accepts either "table alias" or "table AS alias".
+pub(super) fn table_alias(name: &str) -> (&str, Option<&str>) {
+    let name = name.trim_start();
+    if let (table, Some(label)) = alias(name) {
+        return (table.trim_end(), Some(label));
+    }
+    let Some((table, rest)) = name.split_once(char::is_whitespace) else {
+        return (name, None);
+    };
+    let rest = rest.trim_start();
+    let alias = match rest.split_once(char::is_whitespace) {
+        Some((keyword, alias)) if keyword.eq_ignore_ascii_case("as") => alias,
+        _ => rest,
+    };
+    (table, Some(alias.trim()))
 }
 
 /// Escape JSON field names as path strings, then quote the entire path as an SQL literal.

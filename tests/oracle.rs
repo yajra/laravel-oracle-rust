@@ -970,3 +970,35 @@ fn application_models_refresh_defaults_and_rollback_failed_decoding() -> Result<
     assert!(File::delete(&db, Value::Null).is_err());
     Ok(())
 }
+
+#[test]
+#[ignore = "requires an Oracle login with CREATE SESSION"]
+fn forward_join_dependencies_execute_in_sql_order() -> Result<()> {
+    use laravel_oracle::query::Join::Inner;
+    let db = config()?.connect()?;
+    let link = |left: &str, right: &str| {
+        col(format!("{left}.dummy")).eq_column(col(format!("{right}.dummy")))
+    };
+    let base = db.table("dual as d").select(["d.dummy"]);
+    let derived = db.table("dual").filter(col("dummy").eq("X"));
+    let ordered = base
+        .clone()
+        .join(Inner, "dual s1", link("s1", "d"))
+        .join(Inner, "dual o1", link("o1", "s1"))
+        .join(Inner, "dual s2", link("s2", "o1"))
+        .join(Inner, "dual o2", link("o2", "s2"))
+        .join_sub(Inner, derived.clone(), "ds", link("ds", "d"))
+        .join(Inner, "dual o3", link("o3", "ds") & col("o3.dummy").ne("Z"));
+    let reversed = base
+        .join(Inner, "dual o3", link("o3", "ds") & col("o3.dummy").ne("Z"))
+        .join(Inner, "dual o2", link("o2", "s2"))
+        .join(Inner, "dual s2", link("s2", "o1"))
+        .join(Inner, "dual o1", link("o1", "s1"))
+        .join_sub(Inner, derived, "ds", link("ds", "d"))
+        .join(Inner, "dual s1", link("s1", "d"));
+    for query in [ordered, reversed] {
+        assert_eq!(query.get::<String>()?, ["X"]);
+        assert_eq!(query.count()?, 1);
+    }
+    Ok(())
+}

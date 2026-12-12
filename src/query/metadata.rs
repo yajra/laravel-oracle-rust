@@ -62,7 +62,7 @@ impl Query<'_, Connection> {
         {
             return self.to_sql();
         }
-        let table = plan.table.split_whitespace().next().unwrap_or_default();
+        let (table, _) = super::expression::table_alias(&plan.table);
         let mut cache = self.db.json_columns.borrow_mut();
         let columns = cache.columns(self.db, table)?;
         if columns.is_empty() {
