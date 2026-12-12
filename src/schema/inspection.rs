@@ -139,11 +139,14 @@ impl Schema<'_> {
     pub fn indexes(&self, table: &str) -> Result<Vec<IndexInfo>> {
         // COLUMN_EXPRESSION is LONG. Read it directly, then group ordered columns in Rust
         // so function arguments containing commas remain a single expression.
+        // A grantee can see a primary constraint with a null INDEX_OWNER. Match the
+        // table as well as the index name before falling back to its owner.
         let rows = self.0.select::<Row>(
             "select lower(i.index_name), lower(i.index_type), decode(i.uniqueness,'UNIQUE',1,0),
                 decode(k.constraint_type,'P',1,0), c.column_name, e.column_expression
              from all_indexes i join all_ind_columns c on c.index_owner=i.owner and c.index_name=i.index_name
-             left join all_constraints k on k.index_owner=i.owner and k.index_name=i.index_name and k.constraint_type='P'
+             left join all_constraints k on k.owner=i.table_owner and k.table_name=i.table_name
+                  and coalesce(k.index_owner,k.owner)=i.owner and k.index_name=i.index_name and k.constraint_type='P'
              left join all_ind_expressions e on e.index_owner=c.index_owner and e.index_name=c.index_name and e.column_position=c.column_position
              where i.table_owner=coalesce(upper(:1),sys_context('USERENV','CURRENT_SCHEMA')) and i.table_name=upper(:2)
              order by i.index_name, c.column_position", &owner_name(self.0,table)?)?;

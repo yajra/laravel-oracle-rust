@@ -1002,3 +1002,37 @@ fn forward_join_dependencies_execute_in_sql_order() -> Result<()> {
     }
     Ok(())
 }
+
+#[path = "oracle/cross_schema.rs"]
+mod cross_schema;
+
+#[test]
+#[ignore = "requires a disposable Oracle schema with trigger privileges"]
+fn schema_and_table_prefixes_apply_to_generated_triggers_and_sequences() -> Result<()> {
+    let mut cfg = config()?;
+    cfg.server_version = Version::V11g;
+    cfg.prefix = "my_".into();
+    cfg.prefix_schema = cfg.username.clone();
+    let db = cfg.connect()?;
+    let table = Table::new(&db, |t| {
+        t.id();
+        t.string("label", 10);
+    })?;
+    let sequence = db.sequence(&format!("{}_id_seq", table.1));
+    let trigger = format!("my_{}_id_trg", table.1);
+    let status = db.select::<String>(
+        "select status from user_triggers where trigger_name = upper(:1)",
+        &[trigger.into()],
+    )?;
+    assert_eq!(status, ["ENABLED"]);
+    assert!(sequence.exists()?);
+    assert_eq!(
+        db.table(&table.1)
+            .insert_get_id(values!["label"=>"first"])?,
+        1
+    );
+    assert_eq!(sequence.current_value()?, 1);
+    drop(table);
+    assert!(!sequence.exists()?);
+    Ok(())
+}
