@@ -79,6 +79,30 @@ fn matches_php_live_results_and_rollback() -> Result<()> {
         values!["name"=>"Bruno","budget"=>15],
         values!["name"=>"Abby","budget"=>30],
     ])?;
+    let columns = db.schema().columns(&jobs.1)?;
+    record!(
+        "columns",
+        columns
+            .iter()
+            .map(|c| (
+                &c.name,
+                &c.type_name,
+                &c.data_type,
+                c.nullable,
+                c.auto_increment,
+                c.length,
+                c.precision
+            ))
+            .collect::<Vec<_>>()
+    );
+    let indexes = db.schema().indexes(&jobs.1)?;
+    record!(
+        "indexes",
+        indexes
+            .iter()
+            .map(|i| (&i.columns, &i.index_type, i.unique, i.primary))
+            .collect::<Vec<_>>()
+    );
     record!("id", id);
     record!("inserted", read()?);
     record!(
@@ -273,8 +297,8 @@ fn schema_inspection_changes_and_nested_savepoints() -> Result<()> {
     assert!(schema.has_table(&jobs.1)?);
     assert_eq!(schema.column_listing(&jobs.1)?, ["id", "name"]);
     assert_eq!(
-        schema.columns(&jobs.1)?[1].get::<String>("comment")?,
-        "team's name"
+        schema.columns(&jobs.1)?[1].comment.as_deref(),
+        Some("team's name")
     );
     assert_eq!(schema.indexes(&jobs.1)?.len(), 2);
     schema.add(&jobs.1, Column::new("abbr", Type::String(10)).nullable())?;
@@ -639,5 +663,123 @@ fn schema_export_import_omits_rows_and_preserves_existing_files() -> Result<()> 
         .unwrap_err();
     assert!(missing.to_string().contains("EXP-00011"));
     assert!(!path.exists());
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Oracle test credentials"]
+fn schema_metadata_handles_expressions_comments_and_invisible_columns() -> Result<()> {
+    let db = config()?.connect()?;
+    let schema = db.schema();
+    let t = Table::new(&db, |t| {
+        t.id();
+        t.column("code", Type::Nvarchar2(15));
+        t.column("cost", Type::Decimal(12, 2)).nullable();
+        t.integer("twice").virtual_as("cost * 2").nullable();
+        t.string("internal", 10).nullable().invisible();
+    })?;
+    let idx = unique_name("prefix");
+    db.execute(
+        &format!("create index {idx} on {} (substr(code, 1, 2),cost)", t.1),
+        &[],
+    )?;
+    let expression = schema
+        .indexes(&t.1)?
+        .into_iter()
+        .find(|i| i.name == idx)
+        .unwrap();
+    assert!(expression.columns[0].starts_with("substr("));
+    assert_eq!(expression.columns.len(), 2);
+    assert_eq!(expression.columns[1], "cost");
+    assert_eq!(schema.column(&t.1, "code")?.length, 15);
+    assert!(schema.column(&t.1, "internal")?.invisible);
+    let cost = schema.column(&t.1, "cost")?;
+    assert_eq!(
+        (cost.precision, cost.scale, cost.data_type.as_str()),
+        (12, 2, "decimal")
+    );
+    let virtual_col = schema.column(&t.1, "twice")?;
+    assert!(virtual_col.default.is_none());
+    assert!(virtual_col.generation.unwrap().expression.contains("COST"));
+    let id = db
+        .table(&t.1)
+        .insert_get_id(values!["code"=>"🇵🇭","cost"=>12.5,"internal"=>"secret"])?;
+    let row = db.table(&t.1).find::<Row>(id)?.unwrap();
+    assert_eq!(row.get::<i64>("twice")?, 25);
+    assert!(row.get::<String>("internal").is_err());
+    assert_eq!(
+        db.table(&t.1).value::<String>("internal")?.as_deref(),
+        Some("secret")
+    );
+    schema.set_table_comment(&t.1, "owner's table")?;
+    schema.set_column_comment(&t.1, "code", "example")?;
+    assert_eq!(
+        schema.column(&t.1, "code")?.comment.as_deref(),
+        Some("example")
+    );
+    let listed = schema
+        .tables(None)?
+        .into_iter()
+        .find(|r| r.get::<String>("name").unwrap() == t.1)
+        .unwrap();
+    assert_eq!(listed.get::<String>("comment")?, "owner's table");
+    schema.drop_index(&idx)?;
+    assert!(!schema.has_index(&t.1, &idx)?);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Oracle Text and CTXAPP in a dedicated test schema"]
+fn full_text_indexes_and_preferences_follow_their_table() -> Result<()> {
+    let db = config()?.connect()?;
+    assert!(db.schema().has_oracle_text()?);
+    let idx = unique_name("fts");
+    let table = Table::new(&db, |t| {
+        t.id();
+        t.string("title", 120);
+        t.text("body");
+        t.full_text(&["title", "body"]).name(&idx);
+    })?;
+    let preference = || {
+        db.select::<i64>(
+        "select count(*) from ctx_user_preferences where pre_name = upper(:1) and pre_object='MULTI_COLUMN_DATASTORE'",
+        &[format!("{idx}_preference").into()])
+    };
+    assert_eq!(preference()?, [1]);
+    let q = db.table(&table.1);
+    q.insert(values!["title"=>"Annual review","body"=>"Cattails grow in the wetland"])?;
+    q.insert(values!["title"=>"Menu","body"=>"Pear tart"])?;
+    assert_eq!(
+        q.filter(col("title").full_text("wetland"))
+            .pluck::<String>("title")?,
+        ["Annual review"]
+    );
+    let unrelated = unique_name("fts");
+    let other = Table::new(&db, |t| {
+        t.id();
+        t.string("title", 120);
+        t.text("body");
+        t.full_text(&["title", "body"]).name(&unrelated);
+    })?;
+    db.schema().drop_full_text(&table.1, &["body"])?;
+    assert_eq!(preference()?, [1]);
+    assert!(db.schema().has_index(&other.1, &format!("{unrelated}_1"))?);
+    drop(table);
+    assert_eq!(preference()?, [0]);
+    assert_eq!(
+        db.select::<i64>(
+            "select count(*) from ctx_user_preferences where pre_name=upper(:1)",
+            &[format!("{unrelated}_preference").into()]
+        )?,
+        [1]
+    );
+    db.schema().drop_full_text(&other.1, &["title", "body"])?;
+    assert_eq!(
+        db.select::<i64>(
+            "select count(*) from ctx_user_preferences where pre_name=upper(:1)",
+            &[format!("{unrelated}_preference").into()]
+        )?,
+        [0]
+    );
     Ok(())
 }

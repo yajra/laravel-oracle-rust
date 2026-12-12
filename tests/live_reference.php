@@ -43,6 +43,8 @@ try {
     $report = function ($key, $value) {
         echo $key, "\t", json_encode($value, JSON_THROW_ON_ERROR), "\n";
     };
+    $report('columns', array_map(fn ($c) => [$c['name'], $c['type_name'], $c['type'], $c['nullable'], $c['auto_increment'], $c['length'], $c['precision']], $schema->getColumns($name)));
+    $report('indexes', array_map(fn ($i) => [$i['columns'], $i['type'], $i['unique'], $i['primary']], $schema->getIndexes($name)));
     $report('id', $id);
     $report('inserted', $read());
     $report('page', $table()->whereLike('name', 'a%')->orderBy('id')->offset(1)->limit(1)->pluck('name')->all());

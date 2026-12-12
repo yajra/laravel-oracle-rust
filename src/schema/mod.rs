@@ -1,9 +1,15 @@
 //! Oracle migration SQL, metadata, sequences and triggers.
 mod column;
 #[cfg(feature = "oci")]
+mod inspection;
+#[cfg(feature = "oci")]
 mod live;
 #[cfg(feature = "oci")]
+pub use inspection::{ColumnInfo, ForeignKeyInfo, Generation, IndexInfo};
+#[cfg(feature = "oci")]
 mod state;
+#[cfg(feature = "oci")]
+mod text;
 use crate::{Error, OracleConfig, Result, Version, config::literal, query::ident};
 pub use column::{Column, Identity, Type};
 #[cfg(feature = "oci")]
@@ -165,8 +171,22 @@ impl Blueprint {
     }
 
     pub fn to_sql(&self, config: &OracleConfig) -> Result<Vec<String>> {
+        self.statements(config, false)
+    }
+
+    /// Compile additions to an existing table, including keys and comments.
+    pub fn alter_sql(&self, config: &OracleConfig) -> Result<Vec<String>> {
+        self.statements(config, true)
+    }
+
+    fn statements(&self, config: &OracleConfig, alter: bool) -> Result<Vec<String>> {
         let table = config.table_name(&self.name)?;
-        if self.columns.is_empty() {
+        if alter && self.temporary {
+            return Err(Error::Invalid(
+                "temporary can only be set at creation".into(),
+            ));
+        }
+        if !alter && self.columns.is_empty() {
             return Err(Error::Invalid("a table needs at least one column".into()));
         }
         let mut definitions = vec![];
@@ -174,7 +194,14 @@ impl Blueprint {
         let mut primary = None;
         let mut legacy = None;
         let mut keys = self.keys.clone();
+        let mut seen = std::collections::BTreeSet::new();
         for column in &self.columns {
+            if column.name.is_empty()
+                || column.name.contains('\0')
+                || !seen.insert(ident(&column.name))
+            {
+                return Err(Error::Invalid("invalid or duplicate column name".into()));
+            }
             definitions.push(column.sql(config, None)?);
             if let Some(comment) = &column.comment {
                 after.push(format!(
@@ -278,10 +305,15 @@ impl Blueprint {
         } else {
             ("", "")
         };
-        let mut statements = vec![format!(
-            "create {kind}table {table} ( {} ){tail}",
-            definitions.join(", ")
-        )];
+        let mut statements = vec![];
+        if !definitions.is_empty() {
+            let definitions = definitions.join(", ");
+            statements.push(if alter {
+                format!("alter table {table} add ( {definitions} )")
+            } else {
+                format!("create {kind}table {table} ( {definitions} ){tail}")
+            });
+        }
         statements.extend(after);
         if let Some(comment) = &self.comment {
             statements.push(format!("comment on table {table} is {}", literal(comment)));
@@ -292,6 +324,7 @@ impl Blueprint {
             statements.push(
                 SequenceOptions {
                     start: column.start.unwrap_or(1),
+                    nocache: column.nocache,
                     ..Default::default()
                 }
                 .create_sql(&seq)?,

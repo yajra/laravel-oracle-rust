@@ -1,3 +1,5 @@
+columns	[["id","number","bigint",false,true,22,19],["name","varchar2","varchar2",false,false,50,0],["budget","number","int",true,false,22,10],["notes","clob","clob",true,false,4000,0],["payload","blob","blob",true,false,4000,0]]
+indexes	[[["id"],"normal",true,true],[["name"],"normal",true,false]]
 id	1
 inserted	[["1","Alice",null],["2","Bruno","15"],["3","Abby","30"]]
 page	["Abby"]

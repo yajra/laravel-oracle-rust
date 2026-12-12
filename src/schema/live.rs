@@ -1,7 +1,7 @@
 use super::{Blueprint, Column, SequenceOptions, trigger_sql};
-use crate::{Connection, Error, Result, Row, Value, Version, query::ident};
+use crate::{Connection, Error, Result, Row, Value, query::ident};
 
-pub struct Schema<'db>(&'db Connection);
+pub struct Schema<'db>(pub(super) &'db Connection);
 pub struct Sequence<'db> {
     db: &'db Connection,
     name: String,
@@ -25,7 +25,7 @@ fn ignore_missing(result: Result<u64>, code: i32) -> Result<()> {
         result => result.map(|_| ()),
     }
 }
-fn owner_name(db: &Connection, name: &str) -> Result<[Value; 2]> {
+pub(super) fn owner_name(db: &Connection, name: &str) -> Result<[Value; 2]> {
     let (owner, table) = db.config().qualified_name(name)?;
     Ok([owner.into(), table.into()])
 }
@@ -37,6 +37,12 @@ impl Sequence<'_> {
     pub fn create(&self, options: SequenceOptions) -> Result<()> {
         self.db
             .execute(&options.create_sql(&self.quoted()?)?, &[])?;
+        Ok(())
+    }
+    pub fn force_create(&self, options: SequenceOptions) -> Result<()> {
+        let command = options.create_sql(&self.quoted()?)?;
+        self.drop_if_exists()?;
+        self.db.execute(&command, &[])?;
         Ok(())
     }
     pub fn exists(&self) -> Result<bool> {
@@ -81,6 +87,14 @@ impl Schema<'_> {
         }
         Ok(())
     }
+    pub fn table(&self, table: &str, build: impl FnOnce(&mut Blueprint)) -> Result<()> {
+        let mut blueprint = Blueprint::new(table);
+        build(&mut blueprint);
+        for sql in blueprint.alter_sql(self.0.config())? {
+            self.0.execute(&sql, &[])?;
+        }
+        Ok(())
+    }
     fn alter(&self, table: &str, clause: &str) -> Result<()> {
         let name = self.0.config().table_name(table)?;
         self.0
@@ -88,27 +102,44 @@ impl Schema<'_> {
         Ok(())
     }
     pub fn add(&self, table: &str, column: &Column) -> Result<()> {
-        self.alter(
-            table,
-            &format!("add ( {} )", column.sql(self.0.config(), None)?),
-        )
+        self.table(table, |t| t.columns.push(column.clone()))
     }
     pub fn change(&self, table: &str, column: &Column) -> Result<()> {
-        let current = self
-            .columns(table)?
-            .into_iter()
-            .find(|r| {
-                r.get::<String>("name")
-                    .is_ok_and(|n| n.eq_ignore_ascii_case(&column.name))
-            })
-            .ok_or_else(|| Error::Invalid("cannot change an unknown column".into()))?;
-        self.alter(
-            table,
+        let current = self.column(table, &column.name)?;
+        if current.generation.is_some() {
+            return Err(Error::Unsupported(
+                "This database driver does not support modifying generated columns.",
+            ));
+        }
+        let sql = column.sql(self.0.config(), Some(current.nullable))?;
+        self.alter(table, &format!("modify ( {sql} )"))?;
+        if let Some(comment) = &column.comment {
+            self.set_column_comment(table, &column.name, comment)?;
+        }
+        Ok(())
+    }
+    pub fn set_column_comment(&self, table: &str, column: &str, comment: &str) -> Result<()> {
+        let name = self.0.config().table_name(table)?;
+        self.0.execute(
             &format!(
-                "modify ( {} )",
-                column.sql(self.0.config(), Some(current.get("nullable")?))?
+                "comment on column {name}.{} is {}",
+                ident(column),
+                crate::config::literal(comment)
             ),
-        )
+            &[],
+        )?;
+        Ok(())
+    }
+    pub fn set_table_comment(&self, table: &str, comment: &str) -> Result<()> {
+        let name = self.0.config().table_name(table)?;
+        self.0.execute(
+            &format!(
+                "comment on table {name} is {}",
+                crate::config::literal(comment)
+            ),
+            &[],
+        )?;
+        Ok(())
     }
     pub fn rename_column(&self, table: &str, from: &str, to: &str) -> Result<()> {
         self.alter(
@@ -203,7 +234,9 @@ impl Schema<'_> {
              where k.owner=coalesce(upper(:1),sys_context('USERENV','CURRENT_SCHEMA')) and k.table_name=upper(:2)
                and k.constraint_type='P' and c.position=1 and d.referenced_type='SEQUENCE' and d.referenced_owner=k.owner",
              &owner_name(self.0,table)?)?;
+        let prefs = self.text_preferences(table)?;
         self.0.execute(&sql, &[])?;
+        self.release_preferences(prefs)?;
         for (column, trigger, sequence) in linked {
             let seq = config.auto_name(table, &column, "seq")?;
             let trg = config.auto_name(table, &column, "trg")?;
@@ -228,60 +261,24 @@ impl Schema<'_> {
           where owner=coalesce(upper(:1),sys_context('USERENV','CURRENT_SCHEMA')) order by view_name",&[owner.into()])
     }
     pub fn types(&self, owner: Option<&str>) -> Result<Vec<Row>> {
-        self.0.select("select lower(owner) as \"schema\", lower(type_name) as \"name\", typecode as \"type\" from all_types
-          where owner=coalesce(upper(:1),sys_context('USERENV','CURRENT_SCHEMA')) order by type_name",&[owner.into()])
+        self.0.select(
+            r#"select lower(owner) as "schema",lower(type_name) as "name",
+                 lower(owner || '.' || type_name) as "schema_qualified_name",
+                 lower(typecode) as "type",lower(typecode) as "category",0 as "implicit"
+            from all_types where predefined='NO' and typecode <> 'COLLECTION'
+               and owner=coalesce(upper(:1),sys_context('USERENV','CURRENT_SCHEMA'))
+            union all
+            select lower(owner),lower(type_name),lower(owner || '.' || type_name),
+                 lower(replace(coll_type, ' ', '_')), 'collection', 0 from all_coll_types
+               where owner=coalesce(upper(:2),sys_context('USERENV','CURRENT_SCHEMA'))
+            order by 1,2"#,
+            &[owner.into(), owner.into()],
+        )
     }
     pub fn has_table(&self, table: &str) -> Result<bool> {
         Ok(self.0.select::<u64>("select count(*) from all_tables where owner=coalesce(upper(:1),sys_context('USERENV','CURRENT_SCHEMA')) and table_name=upper(:2)",&owner_name(self.0,table)?)?[0]>0)
     }
     pub fn has_view(&self, view: &str) -> Result<bool> {
         Ok(self.0.select::<u64>("select count(*) from all_views where owner=coalesce(upper(:1),sys_context('USERENV','CURRENT_SCHEMA')) and view_name=upper(:2)",&owner_name(self.0,view)?)?[0]>0)
-    }
-    pub fn columns(&self, table: &str) -> Result<Vec<Row>> {
-        let (auto, visible) = if self.0.config().server_version >= Version::V12c {
-            (
-                "decode(t.identity_column,'YES',1,0)",
-                "(t.hidden_column='NO' or t.user_generated='YES')",
-            )
-        } else {
-            ("0", "t.hidden_column='NO'")
-        };
-        let sql = format!("select lower(t.column_name) as \"name\", lower(t.data_type) as \"type_name\",
-              t.data_length as \"length\", t.data_precision as \"precision\", t.data_scale as \"scale\", decode(t.nullable,'Y',1,0) as \"nullable\",
-              {auto} as \"auto_increment\", t.data_default as \"default\", c.comments as \"comment\", t.virtual_column as \"virtual\"
-            from all_tab_cols t left join all_col_comments c on c.owner=t.owner and c.table_name=t.table_name and c.column_name=t.column_name
-            where t.owner=coalesce(upper(:1),sys_context('USERENV','CURRENT_SCHEMA')) and t.table_name=upper(:2) and {visible} order by t.internal_column_id");
-        self.0.select(&sql, &owner_name(self.0, table)?)
-    }
-    pub fn column_listing(&self, table: &str) -> Result<Vec<String>> {
-        self.columns(table)?
-            .into_iter()
-            .map(|r| r.get("name"))
-            .collect()
-    }
-    pub fn has_column(&self, table: &str, column: &str) -> Result<bool> {
-        Ok(self
-            .column_listing(table)?
-            .iter()
-            .any(|c| c.eq_ignore_ascii_case(column)))
-    }
-    pub fn indexes(&self, table: &str) -> Result<Vec<Row>> {
-        self.0.select("select lower(i.index_name) as \"name\", lower(i.index_type) as \"type\", decode(i.uniqueness,'UNIQUE',1,0) as \"unique\",
-             max(decode(k.constraint_type,'P',1,0)) as \"primary\",
-             listagg(lower(c.column_name), ',') within group (order by c.column_position) as \"columns\"
-             from all_indexes i join all_ind_columns c on c.index_owner=i.owner and c.index_name=i.index_name
-             left join all_constraints k on k.index_owner=i.owner and k.index_name=i.index_name and k.constraint_type='P'
-             where i.table_owner=coalesce(upper(:1),sys_context('USERENV','CURRENT_SCHEMA')) and i.table_name=upper(:2)
-             group by i.index_name,i.index_type,i.uniqueness order by i.index_name",&owner_name(self.0,table)?)
-    }
-    pub fn foreign_keys(&self, table: &str) -> Result<Vec<Row>> {
-        self.0.select("select lower(k.constraint_name) as \"name\", lower(k.r_owner) as \"foreign_schema\", lower(r.table_name) as \"foreign_table\",
-             listagg(lower(c.column_name), ',') within group (order by c.position) as \"columns\",
-             listagg(lower(r.column_name), ',') within group (order by c.position) as \"foreign_columns\",
-             lower(k.delete_rule) as \"on_delete\", k.status as \"status\"
-             from all_constraints k join all_cons_columns c on c.owner=k.owner and c.constraint_name=k.constraint_name
-             join all_cons_columns r on r.owner=k.r_owner and r.constraint_name=k.r_constraint_name and r.position=c.position
-             where k.constraint_type='R' and k.owner=coalesce(upper(:1),sys_context('USERENV','CURRENT_SCHEMA')) and k.table_name=upper(:2)
-             group by k.constraint_name,k.r_owner,r.table_name,k.delete_rule,k.status order by k.constraint_name",&owner_name(self.0,table)?)
     }
 }

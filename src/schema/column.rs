@@ -91,6 +91,7 @@ pub struct Column {
     pub kind: Type,
     pub(super) start: Option<i64>,
     pub(super) increment: bool,
+    pub(super) nocache: bool,
     pub(super) comment: Option<String>,
     nullable: bool,
     default: Option<String>,
@@ -107,6 +108,7 @@ impl Column {
             kind,
             start: None,
             increment: false,
+            nocache: false,
             comment: None,
             nullable: false,
             default: None,
@@ -118,6 +120,10 @@ impl Column {
     }
     pub fn nullable(&mut self) -> &mut Self {
         self.nullable = true;
+        self
+    }
+    pub fn nocache(&mut self) -> &mut Self {
+        self.nocache = true;
         self
     }
     pub fn starting_value(&mut self, n: i64) -> &mut Self {
