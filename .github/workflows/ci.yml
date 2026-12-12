@@ -41,6 +41,8 @@ jobs:
         run: cargo test --locked --no-default-features
       - name: Test standalone OCI support
         run: cargo test --locked --no-default-features --features oci
+      - name: Verify the local Laravel patch installer
+        run: python3 -B -m unittest discover -s framework
       - name: Verify the packaged crate
         run: cargo package --locked
 
@@ -111,3 +113,10 @@ jobs:
           SQL
       - name: Run live Oracle, Laravel and schema reset tests
         run: cargo test --locked --test oracle --test provider --test schema_reset -- --ignored --test-threads=1
+      - name: Test Oracle as Laravel's default connection
+        run: |
+          python3 framework/install.py
+          rustfmt --edition 2024 --check framework/driver/mod.rs framework/builder.rs framework/example/database/migrations/*.rs
+          cargo fmt --manifest-path framework/example/Cargo.toml --all --check
+          cargo clippy --manifest-path framework/example/Cargo.toml --all-targets -- -D warnings
+          cargo test --manifest-path framework/example/Cargo.toml -- --include-ignored --test-threads=1
