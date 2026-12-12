@@ -10,6 +10,7 @@ use oracle::{
 };
 use std::{
     cell::{Cell, RefCell},
+    io::Read,
     panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
 };
 
@@ -49,6 +50,22 @@ impl ToSql for Value {
 
 pub(crate) fn params(values: &[Value]) -> Vec<&dyn ToSql> {
     values.iter().map(|v| v as &dyn ToSql).collect()
+}
+
+pub(crate) fn read_clob(lob: Option<impl Read>) -> Result<Value> {
+    let Some(mut lob) = lob else {
+        return Ok(Value::Null);
+    };
+    // Fixed-size OCI character offsets can split a UTF-16 surrogate pair (ORA-22831).
+    let mut bytes = Vec::new();
+    lob.read_to_end(&mut bytes)
+        .map_err(|e| match e.downcast::<oracle::Error>() {
+            Ok(e) => Error::from(e),
+            Err(e) => Error::Decode(format!("reading CLOB: {e}")),
+        })?;
+    String::from_utf8(bytes)
+        .map(Value::Text)
+        .map_err(|e| Error::Decode(format!("invalid CLOB text: {e}")))
 }
 
 impl Connection {

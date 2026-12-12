@@ -110,7 +110,7 @@ mod live {
     use crate::{Connection, Decode, FromRow, Row, Values};
     use oracle::{
         SqlValue,
-        sql_type::{OracleType, RefCursor, ToSql},
+        sql_type::{Clob, OracleType, RefCursor, ToSql},
     };
 
     impl Output {
@@ -124,6 +124,9 @@ mod live {
         }
         fn read(self, stmt: &oracle::Statement, name: &str) -> Result<Value> {
             Ok(match self {
+                Self::Clob => {
+                    crate::connection::read_clob(stmt.bind_value::<_, Option<Clob>>(name)?)?
+                }
                 Self::Blob => Value::from(stmt.bind_value::<_, Option<Vec<u8>>>(name)?),
                 _ => Value::from(stmt.bind_value::<_, Option<String>>(name)?),
             })

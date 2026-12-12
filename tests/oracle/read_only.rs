@@ -14,6 +14,29 @@ fn rows<T: FromRow>(db: &Connection, data: &str, query: Query<'_, Connection>) -
 }
 
 #[test]
+#[ignore = "requires Oracle test credentials"]
+fn plsql_clob_outputs_keep_supplementary_characters_at_read_boundaries() -> Result<()> {
+    use laravel_oracle::{Output, Procedure, Value};
+
+    let db = config()?.connect()?;
+    let round_trip = |value| {
+        db.call(
+            &Procedure::new("to_clob")
+                .input("payload", value)
+                .returns(Output::Clob),
+        )?
+        .get::<Option<String>>("result")
+    };
+    // The emoji straddles the driver's first 8,192 UTF-16 code units.
+    let text = "文🪴".repeat(20_000);
+    let actual = round_trip(Value::Clob(text.clone()))?.unwrap();
+    assert_eq!(text.len(), actual.len());
+    assert!(text == actual, "PL/SQL CLOB contents changed");
+    assert_eq!(round_trip(Value::Null)?, None);
+    Ok(())
+}
+
+#[test]
 #[ignore = "requires Oracle 12c or later"]
 fn json_filters_keep_boolean_values_and_case_sensitive_paths() -> Result<()> {
     let db = config()?.connect()?;
