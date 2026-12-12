@@ -31,3 +31,7 @@ incremental = false
 [[example]]
 name = "connect"
 required-features = ["oci"]
+
+[[example]]
+name = "laravel"
+required-features = ["laravel"]
