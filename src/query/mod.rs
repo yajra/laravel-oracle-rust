@@ -49,13 +49,6 @@ impl<'a> Compiler<'a> {
         self.bindings.push(value.clone());
         format!(":{}", self.bindings.len())
     }
-    fn bind_list(&mut self, values: &[Value]) -> String {
-        values
-            .iter()
-            .map(|v| self.bind(v))
-            .collect::<Vec<_>>()
-            .join(", ")
-    }
     fn finish(self, sql: String) -> Statement {
         Statement {
             sql,

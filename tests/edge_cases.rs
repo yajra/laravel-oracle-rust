@@ -371,3 +371,41 @@ fn typed_rows_distinguish_nulls_missing_values_and_numeric_overflow() -> Result<
     assert!(!cfg.is_lost_connection(&error(942)));
     Ok(())
 }
+
+#[test]
+fn json_boolean_binds_are_text_only_in_json_predicates() -> Result<()> {
+    for server_version in [Version::V12c, Version::V19c, Version::V21c, Version::V23ai] {
+        let db = OracleConfig {
+            server_version,
+            ..Default::default()
+        };
+        let statement = db
+            .table("users")
+            .filter(col("active").eq(true))
+            .filter(col("options->Active").eq(false))
+            .filter(col("options->enabled").in_list([true, false]))
+            .filter(col("options->count").eq(3))
+            .filter(col("flags").json_contains([false]))
+            .filter(col("verified").null_safe_eq(false))
+            .to_sql()?;
+        assert_eq!(
+            statement.bindings,
+            [
+                true.into(),
+                "false".into(),
+                "true".into(),
+                "false".into(),
+                3.into(),
+                "false".into(),
+                false.into()
+            ]
+        );
+        assert!(
+            statement
+                .sql
+                .contains(r#"json_value("OPTIONS", '$."Active"') = :2"#)
+        );
+        assert!(statement.sql.contains("jt.value=:6"));
+    }
+    Ok(())
+}

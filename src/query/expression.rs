@@ -323,6 +323,23 @@ fn path(parts: &[&str], array: bool) -> Result<String> {
 }
 
 impl Compiler<'_> {
+    // JSON_VALUE and our JSON_TABLE projection return booleans as VARCHAR2 text.
+    // OCI normally binds a Rust bool as NUMBER, which would force ORA-01722.
+    fn bind_scalar(&mut self, value: &Value, json: bool) -> String {
+        if json && let Value::Bool(b) = value {
+            return self.bind(&Value::Text(b.to_string()));
+        }
+        self.bind(value)
+    }
+
+    fn bind_list(&mut self, values: &[Value], json: bool) -> String {
+        values
+            .iter()
+            .map(|v| self.bind_scalar(v, json))
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+
     pub(super) fn field_path(&self, name: &str, array: bool) -> Result<(String, String)> {
         if self.config.server_version < Version::V12c {
             return Err(Error::Unsupported(
@@ -400,7 +417,7 @@ impl Compiler<'_> {
                 let sql = format!(
                     "EXISTS (SELECT 1 FROM JSON_TABLE({field}, {path} COLUMNS (value VARCHAR2(4000) PATH '$')) jt WHERE jt.value"
                 );
-                let binds = self.bind_list(values);
+                let binds = self.bind_list(values, true);
                 return Ok(if values.len() == 1 {
                     format!("{sql}={binds})")
                 } else {
@@ -413,20 +430,27 @@ impl Compiler<'_> {
             _ => {}
         }
         let c = self.column(&p.name)?;
+        let json = p.name.contains("->");
         Ok(match &p.condition {
-            Compare(op, v) => format!("{c} {} {}", op.sql(), self.bind(v)),
-            CaseInsensitive(value) => format!("upper({c}) = upper({})", self.bind(value)),
+            Compare(op, v) => format!("{c} {} {}", op.sql(), self.bind_scalar(v, json)),
+            CaseInsensitive(value) => {
+                format!("upper({c}) = upper({})", self.bind_scalar(value, json))
+            }
             CompareColumn(op, other) => format!("{c} {} {}", op.sql(), self.column(&other.0)?),
             Null(neg) => format!("{c} is {}null", not(*neg)),
-            NullSafe(v) => format!("DECODE({c}, {}, 1, 0) = 1", self.bind(v)),
-            Between(a, b) => format!("{c} between {} and {}", self.bind(a), self.bind(b)),
+            NullSafe(v) => format!("DECODE({c}, {}, 1, 0) = 1", self.bind_scalar(v, json)),
+            Between(a, b) => format!(
+                "{c} between {} and {}",
+                self.bind_scalar(a, json),
+                self.bind_scalar(b, json)
+            ),
             In(vs, neg) => {
                 if vs.is_empty() {
                     return Ok(if *neg { "1 = 1" } else { "0 = 1" }.into());
                 }
                 let mut chunks = vs
                     .chunks(1000)
-                    .map(|chunk| format!("{c} {}in ({})", not(*neg), self.bind_list(chunk)))
+                    .map(|chunk| format!("{c} {}in ({})", not(*neg), self.bind_list(chunk, json)))
                     .collect::<Vec<_>>();
                 if chunks.len() == 1 {
                     chunks.pop().unwrap()

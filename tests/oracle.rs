@@ -1036,3 +1036,6 @@ fn schema_and_table_prefixes_apply_to_generated_triggers_and_sequences() -> Resu
     assert!(!sequence.exists()?);
     Ok(())
 }
+
+#[path = "oracle/read_only.rs"]
+mod read_only;
