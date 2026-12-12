@@ -1,0 +1,101 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_call:
+    inputs:
+      commit:
+        description: Release commit to check
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_TARGET_DIR: ${{ github.workspace }}/target
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    name: Workspace checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: ${{ inputs.commit || github.sha }}
+          persist-credentials: false
+      - name: Test release version rules
+        run: python3 -B -m unittest discover -s .github/scripts
+      - run: cargo fmt --all --check
+      - run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - run: cargo test --locked --workspace
+      - name: Test SQL generation without OCI or Laravel
+        run: cargo test --locked --no-default-features
+      - name: Test standalone OCI support
+        run: cargo test --locked --no-default-features --features oci
+      - name: Verify the packaged crate
+        run: cargo package --locked
+
+  oracle:
+    name: Oracle Free
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    services:
+      oracle:
+        image: container-registry.oracle.com/database/free@sha256:481dbb4a1ea7cac6aadd354ff42b48fb7e4df955725158f237ad58c8fca1f458 # 23.26.1.0-lite
+        ports:
+          - 127.0.0.1:1521:1521
+        options: >-
+          --shm-size=1g
+          --health-start-period=2m
+          --health-interval=10s
+          --health-timeout=30s
+          --health-retries=20
+    env:
+      OCI8_TEST: '1'
+      DB_HOST: 127.0.0.1
+      DB_PORT: '1521'
+      DB_SERVICE_NAME: FREEPDB1
+      DB_SERVER_VERSION: 23ai
+      DB_USERNAME: ORACLE_CI
+      OCI8_RESET_USER: ORACLE_RESET
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: ${{ inputs.commit || github.sha }}
+          persist-credentials: false
+      - name: Install Oracle Instant Client and export tools
+        run: bash .github/scripts/instant-client.sh
+      - name: Create disposable test and reset schemas
+        env:
+          ORACLE_CONTAINER: ${{ job.services.oracle.id }}
+        run: |
+          password="Ci9$(openssl rand -hex 12)"
+          reset_password="Ci9$(openssl rand -hex 12)"
+          echo "::add-mask::$password"
+          echo "::add-mask::$reset_password"
+          echo "DB_PASSWORD=$password" >> "$GITHUB_ENV"
+          echo "OCI8_RESET_PASSWORD=$reset_password" >> "$GITHUB_ENV"
+
+          docker exec -i "$ORACLE_CONTAINER" sqlplus -L -s / as sysdba <<SQL
+          whenever oserror exit failure
+          whenever sqlerror exit failure
+          alter session set container = FREEPDB1;
+          alter session set db_create_file_dest = '/opt/oracle/oradata';
+          create tablespace ci_data datafile size 64M autoextend on next 16M maxsize 512M;
+          create user $DB_USERNAME identified by "$password" default tablespace ci_data quota unlimited on ci_data;
+          grant create session, create table, create sequence, create trigger, create procedure, ctxapp to $DB_USERNAME;
+          create user $OCI8_RESET_USER identified by "$reset_password" default tablespace ci_data quota unlimited on ci_data;
+          grant create session, create table, create sequence, create view, create type to $OCI8_RESET_USER;
+          exit
+          SQL
+      - name: Run live Oracle, Laravel and schema reset tests
+        run: cargo test --locked --test oracle --test provider --test schema_reset -- --ignored --test-threads=1
