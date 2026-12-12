@@ -870,3 +870,42 @@ fn failed_transactions_leave_the_session_reusable() -> Result<()> {
     assert_eq!(cfg.connect()?.table(&table.1).pluck::<i64>("n")?, [3]);
     Ok(())
 }
+
+#[test]
+#[ignore = "requires Oracle test credentials"]
+fn session_changes_are_local_and_presence_checks_restore_original_settings() -> Result<()> {
+    let mut cfg = config()?;
+    cfg.session.push(("NLS_SORT".into(), "BINARY_AI".into()));
+    cfg.session.push(("NLS_COMP".into(), "LINGUISTIC".into()));
+    let mut db = cfg.connect()?;
+    let settings = |conn: &Connection| {
+        conn.select::<(String,String)>(
+        "select parameter,value from nls_session_parameters where parameter in ('NLS_SORT','NLS_COMP') order by parameter", &[])
+    };
+    let original = settings(&db)?;
+    assert_eq!(original[1].1, "BINARY_AI");
+    assert_eq!(db.table("dual").presence_count("dummy", "x")?, 1);
+    assert_eq!(settings(&db)?, original);
+    assert!(
+        db.table(&unique_name("missing"))
+            .presence_count("value", "x")
+            .is_err()
+    );
+    assert_eq!(settings(&db)?, original);
+    assert!(!db.server_version()?.is_empty());
+    assert!(db.thread_count()?.is_none_or(|n| n > 0));
+    db.set_schema(&cfg.username)?;
+    db.set_schema_prefix(&cfg.username);
+    assert_eq!(db.schema_name(), cfg.username);
+    let table = Table::new(&db, |t| {
+        t.id();
+        t.string("code", 10);
+    })?;
+    let q = db.table(&table.1);
+    q.insert(values!["code"=>"first"])?;
+    assert_eq!(q.value::<String>("code")?.as_deref(), Some("first"));
+    drop(table);
+    db.set_schema_prefix("");
+    assert_eq!(db.schema_name(), cfg.username);
+    Ok(())
+}

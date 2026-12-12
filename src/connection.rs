@@ -160,6 +160,11 @@ impl Connection {
         self.config.schema = Some(schema.into());
         Ok(())
     }
+    /// Change qualification for subsequent queries without changing the database session.
+    pub fn set_schema_prefix(&mut self, prefix: &str) {
+        self.config.prefix_schema = prefix.into();
+        self.clear_metadata_cache();
+    }
     pub fn schema_name(&self) -> &str {
         if !self.config.prefix_schema.is_empty() {
             &self.config.prefix_schema
@@ -278,7 +283,7 @@ impl Connection {
             }
             Ok(Err(error)) => {
                 let result = rollback();
-                if !error.is_lost_connection() {
+                if !self.config.is_lost_connection(&error) {
                     result?;
                 }
                 Err(error)

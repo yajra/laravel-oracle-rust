@@ -104,6 +104,8 @@ pub struct OracleConfig {
     pub skip_session_vars: bool,
     pub session_vars: Vec<(String, String)>,
     pub session: Vec<(String, String)>,
+    /// Extra OCI error numbers to classify as a lost connection. Writes are never replayed.
+    pub reconnect_errors: Vec<i32>,
 }
 
 impl fmt::Debug for OracleConfig {
@@ -143,11 +145,29 @@ impl Default for OracleConfig {
             skip_session_vars: false,
             session_vars: Vec::new(),
             session: Vec::new(),
+            reconnect_errors: Vec::new(),
         }
     }
 }
 
 impl OracleConfig {
+    pub fn is_lost_connection(&self, error: &Error) -> bool {
+        error.is_lost_connection()
+            || error
+                .code()
+                .is_some_and(|code| self.reconnect_errors.contains(&code))
+    }
+
+    /// The configured date format. A later session override affects the open session only.
+    pub fn date_format(&self) -> &str {
+        self.session_vars
+            .iter()
+            .chain(&self.session)
+            .rev()
+            .find(|(key, _)| key.eq_ignore_ascii_case("NLS_DATE_FORMAT"))
+            .map_or(DATE_FORMAT, |(_, value)| value.as_str())
+    }
+
     pub fn from_env() -> Result<Self> {
         Self::from_lookup(|key| std::env::var(key).ok())
     }

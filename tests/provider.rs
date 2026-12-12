@@ -269,3 +269,28 @@ mod accounts {
         Ok(())
     }
 }
+
+#[tokio::test]
+async fn invalid_environment_is_reported_on_resolution_and_can_be_replaced() {
+    let invalid = application()
+        .with_env("DB_SERVER_VERSION", "invalid")
+        .create();
+    let resolution = invalid
+        .scope(async || laravel::container::resolve::<Oracle>().await)
+        .await;
+    assert!(resolution.is_err());
+    let fixed = application()
+        .with_env("DB_SERVER_VERSION", "invalid")
+        .with_config(|config, _| {
+            config.set(OracleConfig {
+                host: "configured".into(),
+                ..Default::default()
+            });
+        })
+        .create();
+    fixed
+        .get("/api/settings")
+        .await
+        .assert_ok()
+        .assert_see("configured:1521::other_");
+}

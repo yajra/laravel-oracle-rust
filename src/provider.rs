@@ -25,10 +25,15 @@ impl ServiceProvider for OracleServiceProvider {
     fn register(&self, app: &mut Registrar) {
         app.singleton(async |app| {
             let config = app.config();
-            if let Some(error) = config.get::<InvalidConfig>() {
-                return Err(error.0.clone().into());
+            // An application can replace invalid environment defaults via with_config.
+            if let Some(settings) = config.get::<OracleConfig>() {
+                return Ok(Oracle::new(settings.clone()));
             }
-            Ok(Oracle::new(config.section::<OracleConfig>().clone()))
+            let error = config
+                .get::<InvalidConfig>()
+                .map(|invalid| invalid.0.clone())
+                .unwrap_or_else(|| Error::Config("missing Oracle configuration".into()));
+            Err(error.into())
         });
     }
 }
@@ -53,7 +58,7 @@ impl Oracle {
     }
 
     /// Connect and run synchronous Oracle work on a Laravel blocking worker.
-    /// The returned value, rather than the session, crosses the worker boundary.
+    /// Return owned results to the async handler.
     pub async fn run<T: Send + 'static>(
         &self,
         work: impl FnOnce(&mut Connection) -> Result<T> + Send + 'static,

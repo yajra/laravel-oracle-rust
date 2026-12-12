@@ -81,9 +81,15 @@ impl Query<'_, Connection> {
 
 impl Connection {
     fn case_insensitive<T>(&self, operation: impl FnOnce() -> Result<T>) -> Result<T> {
+        let previous = self.select::<(String,String)>(
+            "select parameter, value from nls_session_parameters where parameter in ('NLS_SORT','NLS_COMP')", &[])?;
         self.use_case_insensitive_session()?;
         let result = operation();
-        self.use_case_sensitive_session()?;
+        let vars = previous
+            .iter()
+            .map(|(key, value)| (key.as_str(), value.as_str()))
+            .collect::<Vec<_>>();
+        self.set_session_vars(&vars)?;
         result
     }
 }
