@@ -29,7 +29,9 @@ impl ToSql for Value {
             Self::Integer(_) | Self::Float(_) | Self::Bool(_) => OracleType::Number(0, 0),
             Self::Bytes(_) => OracleType::BLOB,
             Self::Clob(_) => OracleType::CLOB,
-            Self::Text(v) | Self::Json(v) if v.len() > 3999 => OracleType::CLOB,
+            Self::Text(v) | Self::Json(v) if v.len() >= crate::value::CLOB_THRESHOLD => {
+                OracleType::CLOB
+            }
             Self::Text(v) | Self::Json(v) => OracleType::Varchar2(v.len().max(1) as u32),
         })
     }
@@ -233,15 +235,11 @@ impl Connection {
     }
 
     pub(crate) fn write<T>(&self, f: impl FnOnce() -> Result<T>) -> Result<T> {
-        let result = f();
         if self.depth.get() == 0 {
-            if result.is_ok() {
-                self.raw.commit()?;
-            } else {
-                self.raw.rollback()?;
-            }
+            self.transaction(|_| f())
+        } else {
+            f()
         }
-        result
     }
 
     pub fn transaction_level(&self) -> u32 {
@@ -258,24 +256,37 @@ impl Connection {
         self.depth.set(depth + 1);
         let result = catch_unwind(AssertUnwindSafe(|| f(self)));
         self.depth.set(depth);
-        if !matches!(result, Ok(Ok(_))) {
-            let rolled_back = if depth == 0 {
+        let rollback = || {
+            if depth == 0 {
                 self.raw.rollback()
             } else {
                 self.raw
                     .execute(&format!("rollback to savepoint {savepoint}"), &[])
                     .map(|_| ())
-            };
-            if let Err(panic) = result {
-                resume_unwind(panic);
             }
-            rolled_back?;
-        } else if depth == 0 {
-            self.raw.commit()?;
-        }
+        };
         match result {
-            Ok(result) => result,
-            Err(panic) => resume_unwind(panic),
+            Ok(Ok(value)) => {
+                if depth == 0
+                    && let Err(error) = self.raw.commit()
+                {
+                    // Deferred constraints can fail at commit. Keep the original OCI error.
+                    let _ = self.raw.rollback();
+                    return Err(error.into());
+                }
+                Ok(value)
+            }
+            Ok(Err(error)) => {
+                let result = rollback();
+                if !error.is_lost_connection() {
+                    result?;
+                }
+                Err(error)
+            }
+            Err(panic) => {
+                let _ = rollback();
+                resume_unwind(panic)
+            }
         }
     }
 

@@ -1,5 +1,5 @@
 use super::{Column, Compiler, Error, OracleConfig, Query, Result, Statement, ident};
-use crate::{Value, Values, Version};
+use crate::{Value, Values, Version, value::CLOB_THRESHOLD};
 use std::collections::BTreeSet;
 
 /// A joined update can copy a column or set a bound value.
@@ -353,28 +353,45 @@ impl<D: AsRef<OracleConfig>> Query<'_, D> {
 
 impl Compiler<'_> {
     fn batch(&mut self, rows: &[Values], aliases: bool) -> String {
-        // Oracle assigns a type even to a NULL bind. A VARCHAR2 NULL in a numeric
-        // UNION ALL column causes ORA-01790, regardless of the first row's type.
-        let numeric: Vec<_> = (0..rows[0].len())
+        // Even NULL binds have a type. Align the UNION ALL expressions with the
+        // non-null values in their column or Oracle raises ORA-01790.
+        #[derive(Clone, Copy)]
+        enum Kind {
+            Number,
+            Clob,
+            Blob,
+        }
+        let kinds = (0..rows[0].len())
             .map(|i| {
-                rows.iter().any(|row| {
-                    matches!(
-                        row[i].1,
-                        Value::Integer(_) | Value::Float(_) | Value::Bool(_)
-                    )
+                rows.iter().find_map(|row| match &row[i].1 {
+                    Value::Integer(_) | Value::Float(_) | Value::Bool(_) => Some(Kind::Number),
+                    Value::Bytes(_) => Some(Kind::Blob),
+                    Value::Clob(_) => Some(Kind::Clob),
+                    Value::Text(s) | Value::Json(s) if s.len() >= CLOB_THRESHOLD => {
+                        Some(Kind::Clob)
+                    }
+                    _ => None,
                 })
             })
-            .collect();
+            .collect::<Vec<_>>();
         rows.iter()
             .map(|row| {
                 let params = row
                     .iter()
-                    .zip(&numeric)
-                    .map(|((name, v), numeric)| {
-                        let mut placeholder = self.bind(v);
-                        if *numeric && matches!(v, Value::Null) {
-                            placeholder = format!("cast({placeholder} as number)");
-                        }
+                    .zip(&kinds)
+                    .map(|((name, v), kind)| {
+                        let bind = self.bind(v);
+                        let placeholder = match (kind, v) {
+                            (Some(Kind::Number), Value::Null) => format!("cast({bind} as number)"),
+                            (Some(Kind::Blob), Value::Null) => format!("to_blob(hextoraw({bind}))"),
+                            (Some(Kind::Clob), Value::Null) => format!("to_clob({bind})"),
+                            (Some(Kind::Clob), Value::Text(s) | Value::Json(s))
+                                if s.len() < CLOB_THRESHOLD =>
+                            {
+                                format!("to_clob({bind})")
+                            }
+                            _ => bind,
+                        };
                         if aliases {
                             format!("{placeholder} as {}", ident(name))
                         } else {

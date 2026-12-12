@@ -15,6 +15,9 @@ pub enum Value {
     Clob(String),
 }
 
+// Promote strings before exceeding Oracle's standard VARCHAR2 SQL bind size.
+pub(crate) const CLOB_THRESHOLD: usize = 4_000;
+
 macro_rules! integer_values {
     ($($t:ty),*) => {$(
         impl From<$t> for Value {

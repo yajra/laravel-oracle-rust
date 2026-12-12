@@ -783,3 +783,90 @@ fn full_text_indexes_and_preferences_follow_their_table() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+#[ignore = "requires Oracle test credentials"]
+fn lob_batches_are_atomic_in_and_out_of_transactions() -> Result<()> {
+    let cfg = config()?;
+    let db = cfg.connect()?;
+    let table = Table::new(&db, |t| {
+        t.integer("id");
+        t.primary(&["id"]);
+        t.text("notes").nullable();
+        t.binary("data").nullable();
+    })?;
+    let q = || db.table(&table.1);
+    let row = |id: i64, marker: u8| values!["id"=>id,"notes"=>"文🪴".repeat(1600),"data"=>vec![marker;5400]];
+    let empty = values!["id"=>2,"notes"=>Value::Null,"data"=>Value::Null];
+    assert_eq!(q().insert_many(&[row(1, 1), empty])?, 2);
+    assert_eq!(
+        q().find::<Row>(1)?.unwrap().get::<Vec<u8>>("data")?,
+        vec![1; 5400]
+    );
+    assert_eq!(
+        q().find::<Row>(2)?
+            .unwrap()
+            .get::<Option<Vec<u8>>>("data")?,
+        None
+    );
+    assert!(
+        q().insert_many(&[row(3, 3), row(1, 4)])
+            .unwrap_err()
+            .is_unique_constraint()
+    );
+    assert_eq!(cfg.connect()?.table(&table.1).count()?, 2);
+    db.transaction(|conn| {
+        q().insert(row(4, 4))?;
+        assert!(
+            q().insert_many(&[row(5, 5), row(1, 1)])
+                .unwrap_err()
+                .is_unique_constraint()
+        );
+        assert_eq!(conn.transaction_level(), 1);
+        assert_eq!(q().order_by("id").pluck::<i64>("id")?, [1, 2, 4]);
+        assert_eq!(
+            q().upsert(&[row(1, 7), row(6, 8)], &["id"], &["notes", "data"])?,
+            2
+        );
+        Ok(())
+    })?;
+    let check = cfg.connect()?;
+    let q = check.table(&table.1);
+    assert_eq!(q.count()?, 4);
+    assert!(q.find::<Row>(1)?.unwrap().get::<Vec<u8>>("data")? == vec![7; 5400]);
+    assert!(q.find::<Row>(6)?.unwrap().get::<Vec<u8>>("data")? == vec![8; 5400]);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Oracle test credentials"]
+fn failed_transactions_leave_the_session_reusable() -> Result<()> {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    let cfg = config()?;
+    let db = cfg.connect()?;
+    let table = Table::new(&db, |t| {
+        t.integer("n");
+        t.unique(&["n"]).deferrable(true).initially_immediate(false);
+    })?;
+    let q = || db.table(&table.1);
+    let failed = catch_unwind(AssertUnwindSafe(|| {
+        db.transaction(|db| -> Result<()> {
+            assert_eq!(db.transaction_level(), 1);
+            q().insert(values!["n"=>1])?;
+            panic!("caller panicked");
+        })
+    }));
+    assert!(failed.is_err());
+    assert_eq!(db.transaction_level(), 0);
+    assert_eq!(q().count()?, 0);
+    let failed = db
+        .transaction(|_| {
+            q().insert(values!["n"=>2])?;
+            q().insert(values!["n"=>2])
+        })
+        .unwrap_err();
+    assert!(matches!(failed.code(), Some(2091 | 1)), "{failed}");
+    q().insert(values!["n"=>3])?;
+    assert_eq!(cfg.connect()?.table(&table.1).pluck::<i64>("n")?, [3]);
+    Ok(())
+}
