@@ -1,42 +1,173 @@
-# Oracle for Laravel for Rust
+# Oracle for Laravel in Rust
 
-An Oracle connection, query builder and schema builder for Laravel for Rust 0.3.
-The implementation is based on [Laravel OCI8 13.14.1](https://github.com/yajra/laravel-oci8/tree/f9fc97af7110faa20cee942ae3da9823b3a7ac15).
+`laravel-oracle-rust` is a native Rust port of [Laravel OCI8 13.14.1](https://github.com/yajra/laravel-oci8/tree/f9fc97af7110faa20cee942ae3da9823b3a7ac15). It provides Oracle connections, queries, schema changes, stored routines, model persistence, authentication and validation. Applications import the library as `laravel_oracle`.
 
-## Install locally
+Laravel for Rust 0.3 has a [fixed set of database drivers](https://github.com/laravel/rust-framework/blob/e67594d1f2f941b69cd873c1f20aee96cce907c7/crates/database/src/db.rs#L97-L106). Register the Oracle [service provider](https://github.com/laravel/rust-framework/blob/v0.3.0/docs/packages.md) and inject `Oracle`. Setting `DB_CONNECTION=oracle` cannot switch Laravel's built-in `laravel::db`, models, database-backed cache, queue or migration commands to Oracle. Those facilities continue to use their own supported driver.
+
+## Run the example
+
+Use Rust 1.99 or newer. Install Oracle Client or Instant Client for your machine's architecture. If the client is outside the library search path, set `OCI_LIB_DIR` to the directory containing the client libraries. The Rust application needs no PHP installation.
+
+Set `DB_USERNAME` and `DB_PASSWORD` in your environment. From this repository, run the following with the address and version of your Oracle service.
+
+```sh
+export DB_HOST=127.0.0.1 DB_PORT=1521 DB_SERVICE_NAME=FREEPDB1 DB_SERVER_VERSION=23ai
+cargo run --locked --no-default-features --features oci --example connect
+APP_ENV=local cargo run --locked --example laravel -- serve --host 127.0.0.1 --port 8099
+```
+
+The first example prints `[(42, "HELLO")]`. The second starts a local server. From another terminal, run `curl http://127.0.0.1:8099/api/oracle` and expect `[{"dummy":"X"}]`. These examples query Oracle's `DUAL` table and require an empty `DB_PREFIX`.
+
+## Use in another application
+
+For sibling checkouts, add these entries to the application's `Cargo.toml`. An existing Laravel app can keep its own `laravel-rust` features.
 
 ```toml
 [dependencies]
-laravel-rust = "0.3"
+laravel-rust = { version = "0.3", default-features = false }
 laravel-oracle-rust = { path = "../laravel-oracle-rust" }
 ```
 
-Set `DB_HOST`, `DB_SERVICE_NAME`, `DB_USERNAME` and `DB_PASSWORD` in the application environment.
-Set `DB_SERVER_VERSION` for the target Oracle version. The compatibility default is `11g`.
-Install Oracle Instant Client for runtime use, setting `OCI_LIB_DIR` if it is outside the loader path.
+The complete [HTTP example](examples/laravel.rs) can serve as `src/main.rs`. In an existing application, add the provider and route to its current configuration.
 
-Register the provider in the application's existing configuration.
+```rust
+use laravel::{Application, container::Inject, http::Json};
+use laravel_oracle::{Oracle, OracleServiceProvider, Row, col};
+use std::process::ExitCode;
 
-```rust,ignore
-use laravel_oracle::OracleServiceProvider;
-
-laravel::Application::configure()
-    .with_providers(|providers| {
-        providers.add(OracleServiceProvider);
-    })
-```
-
-Inject the Oracle service into a handler.
-
-```rust,ignore
-use laravel::{container::Inject, http::Json};
-use laravel_oracle::{Oracle, Row, col};
-
-pub async fn index(db: Inject<Oracle>) -> laravel::Result<Json<Vec<Row>>> {
-    let rows = db.run(|conn| conn.table("dual").filter(col("dummy").eq("X")).get::<Row>()).await?;
+async fn oracle(db: Inject<Oracle>) -> laravel::Result<Json<Vec<Row>>> {
+    let rows = db
+        .run(|conn| conn.table("dual").filter(col("dummy").eq("X")).get::<Row>())
+        .await?;
     Ok(Json(rows))
+}
+
+fn main() -> ExitCode {
+    Application::configure()
+        .with_providers(|providers| {
+            providers.add(OracleServiceProvider);
+        })
+        .with_routing(|routing, _| {
+            routing.api(|routes| {
+                routes.get("/oracle", oracle);
+            });
+        })
+        .run()
 }
 ```
 
-Laravel 0.3 has a closed database driver enum. The package exposes a separate Oracle service.
-Existing `laravel::db` connections and model queries continue using their configured driver.
+`Oracle::run` opens a session on a Laravel blocking worker and returns an owned result. Put related queries and transactions inside the same closure. Use `move` to pass owned request data. An application with an existing [rust-oracle](https://docs.rs/oracle/0.6.3/oracle/) pool can wrap a checked-out session with `Connection::from_native` on its own blocking worker.
+
+| Cargo features | Available API |
+| --- | --- |
+| Default (`laravel`) | Provider, injected service, Laravel paginator, session user provider and validation rules, plus OCI support |
+| `default-features = false, features = ["oci"]` | Native connections, typed rows, models, PL/SQL, schema operations and transactions |
+| `default-features = false` | Configuration and SQL generation, including bind lists, migration DDL and procedure statements |
+
+## Configuration
+
+The provider reads Laravel's environment, including its loaded `.env`. The standalone `OracleConfig::from_env()` reads process variables. `OracleConfig::from_lookup` accepts an application-owned lookup function.
+
+| Settings | Behavior |
+| --- | --- |
+| `DB_TNS` | An explicit TNS alias, connect descriptor or Easy Connect string takes precedence. |
+| `DB_HOST`, `DB_PORT` | Use a single host or comma-separated hosts with failover. Port defaults to 1521. |
+| `DB_SERVICE_NAME`, `DB_DATABASE` | Use the service name when set. Otherwise the database is a SID. |
+| `DB_USERNAME`, `DB_PASSWORD`, `DB_CHARSET` | The native driver uses AL32UTF8. Set `external_auth` on the typed configuration for external authentication. |
+| `DB_PREFIX`, `DB_SCHEMA_PREFIX`, `ORA_MAX_NAME_LEN` | Table prefix, schema qualification and generated object name limit. The limit defaults to 30 bytes. |
+| `DB_SERVER_VERSION` | SQL compatibility defaults to `11g`. The other feature levels are `12c`, `12cR2`, `19c`, `21c` and `23ai`. Configure the server you target. |
+| `DB_EDITION` | Defaults to `ora$base`. An empty value omits the edition. |
+| `DB_CONNECT_TIMEOUT`, `DB_LOAD_BALANCE`, `DB_RETRY_COUNT`, `DB_RETRY_DELAY`, `DB_TRANSPORT_CONNECT_TIMEOUT`, `DB_EXPIRE_TIME` | Oracle Net descriptor options follow the version gates in the PHP connector. |
+
+To use Oracle alongside another Laravel database, provide a separate config through `.with_config(|config, _| { config.set(oracle_settings.clone()); })`. For one request, `db.dynamic(|cfg| cfg.schema = Some("SALES".into()))` returns an independent service. Session defaults can be customized using `session_vars`, `schema`, `session` and `edition`, in that order. Set `skip_session_vars` to bypass initialization. Use `set_schema` for the session's current schema and `set_schema_prefix` for SQL qualification.
+
+## Queries and transactions
+
+The same builder works on `OracleConfig::table` for compilation and `Connection::table` for execution. `to_sql()` returns an ordered `Statement { sql, bindings }`. Identifiers are quoted and uppercased. Values are bound in SQL order. For raw statements, use native `:1`, `:2` placeholders and supply values separately.
+
+```rust
+use laravel_oracle::{Connection, Result, Row, col, values};
+
+fn add_job(db: &Connection, name: &str) -> Result<Vec<Row>> {
+    db.transaction(|db| {
+        let id = db.table("jobs").insert_get_id(values!["name" => name, "budget" => 25])?;
+        db.table("jobs").filter(col("id").eq(id)).increment("budget", 5)?;
+        db.table("jobs").select(["id", "name", "budget"])
+            .filter(col("id").eq(id)).get()
+    })
+}
+```
+
+Successful standalone writes commit automatically. A transaction commits on `Ok` and rolls back on an error or panic. Nested transactions use savepoints. Oracle DDL commits implicitly. Run schema changes outside DML transactions. Connection errors expose `code()`, `is_unique_constraint()` and `is_lost_connection()`. The crate never replays a write automatically.
+
+- Combine `col` predicates with `&`, `|` and `!`. The builder splits large IN lists, handles version-specific pagination and supports subqueries, joins, lateral joins, grouping, unions and row locks.
+- Use `get::<Row>()`, `first::<T>()`, `find::<T>(id)`, `pluck::<T>("name")` or `cursor::<T>()`. Use `for_page(page, size)` for explicit pages. Inside a Laravel request, `paginate::<Row>(15)` uses the query string and returns Laravel's `Paginator`.
+- Rows expose lowercase labels. Oracle NUMBERs are read as text to retain precision. Decode explicitly with `row.get::<i64>("id")?` or `row.get::<Option<String>>("name")?`. A missing column is an error. SQL NULL becomes `None`.
+- Send a BLOB as `Vec<u8>`, a forced CLOB as `Value::Clob(text)` and SQL NULL as `Value::Null`. Large strings bind as CLOBs. Batch rows must use the same ordered keys.
+- Use `options->tags[0]` for a JSON path. JSON predicates require 12c or later. Path updates use `JSON_TRANSFORM` and require a supporting server patch level. Set one path per underlying column per update. Use `Value::Json` for a serialized object or array.
+- Native JSON is serialized as text on simple table reads in 21c and later. For joins or derived queries, use `.select(["u.id"]).add_json("u.options as settings")`. For raw SQL or PL/SQL cursors, project `json_serialize(options returning clob) as options`. Use `clear_metadata_cache()` after DDL issued on another session.
+- Use `insert_many`, `upsert`, `insert_using` and `update_from` for bulk or joined writes. In a joined update, `update_from(&[("budget", col("rates.amount").into())])` copies a source column.
+
+## Schema and routines
+
+```rust
+use laravel_oracle::{Connection, Result};
+
+fn migrate(db: &Connection) -> Result<()> {
+    db.schema().create("jobs", |t| {
+        t.id();
+        t.string("name", 80);
+        t.integer("budget").nullable();
+        t.unique(&["name"]);
+    })
+}
+```
+
+`id()` uses an identity column on 12c and later. The 11g path uses a sequence and trigger. `schema().table` adds columns and keys. `columns`, `indexes` and `foreign_keys` return typed metadata. Inspect [the schema module](src/schema) for comments, virtual and invisible columns, Oracle Text indexes, sequence options and constraint handling.
+
+Schema-wide operations affect the entire login schema. `drop_all_tables` purges application tables and drops user sequences. `drop_all_views` and `drop_all_types` are separate. These operations require the login's own unprefixed schema. `without_foreign_key_constraints` attempts to restore the original enabled constraints even if the closure fails.
+
+`OracleConfig::dump_schema`, `dump_tables` and `load_schema` use Oracle's original `exp` and `imp` tools. Install those separately and provide a host, service name, username and password. Export to a new file with an extension such as `.dmp`. Exports use `ROWS=N`. Load only trusted files into the same owner. Some Oracle Free installations report `ORA-65047` on owner exports. `dump_tables` can export specific tables in that environment. It does not include the rest of the owner's objects.
+
+Build a `Procedure` with ordered `input`, `out`, `in_out`, `returns` and `cursor` parameters. `db.call(&procedure)` returns output fields. `db.call_with_cursor::<Row>(&procedure)` returns the outputs and one result set. The [live tests](tests/oracle.rs) include runnable examples. Treat raw SQL, virtual column expressions and custom SQL types as trusted application code.
+
+## Models, authentication and validation
+
+Implement `FromRow` and `laravel_oracle::Model` on an application record. Set `TABLE`, override `KEY` when the primary key differs from `id`, and optionally specify `SEQUENCE`. Use `create`, `find`, `update`, `delete` and `query`. Inserts and updates reload database defaults and roll back if the record cannot be decoded.
+
+The [application test](tests/provider.rs) shows a complete user type implementing Laravel's `Authenticatable`, a session login, remember token, password update and validation rules. Add the user provider to the application builder after registering `OracleServiceProvider`.
+
+```rust
+.with_services(OracleUsers::<User>::register)
+.with_auth(|auth, _| {
+    auth.session::<OracleUsers<User>>();
+})
+```
+
+Use `Rule::custom(oracle.unique("users", "email").ignore(id))` or `Rule::custom(oracle.exists("users", "email"))`. Presence checks temporarily enable case-insensitive comparisons and restore the caller's session settings. A database error remains distinct from a validation rejection.
+
+## Verification
+
+```sh
+cargo fmt --all --check
+cargo clippy --workspace --locked --all-targets -- -D warnings
+cargo test --workspace --locked
+cargo test --locked --no-default-features
+cargo test --locked --no-default-features --features oci
+```
+
+[SQL fixtures](tests/reference.tsv) cover connection descriptors, version-specific SQL and binds, schema DDL and PL/SQL calls. [Live fixtures](tests/live.tsv) compare ordered values, metadata, writes and rollback against PHP. Regenerate from a Laravel OCI8 13.14.1 checkout with its Composer dependencies.
+
+```sh
+php tests/reference.php /path/to/laravel-oci8 | diff -u tests/reference.tsv -
+OCI8_TEST=1 php tests/live_reference.php /path/to/laravel-oci8 | diff -u tests/live.tsv -
+```
+
+Only run live tests in a **disposable** Oracle schema. Use `DB_SERVER_VERSION=23ai`, empty table and schema prefixes and a user able to create tables, indexes, triggers, sequences, functions and procedures. The Oracle Text case requires Oracle Text and `CTXAPP`. The export case needs the original `exp` and `imp` executables. Both commands below use `DB_USERNAME` and `DB_PASSWORD`.
+
+```sh
+OCI8_TEST=1 cargo test --locked --test oracle -- --include-ignored
+OCI8_TEST=1 cargo test --locked --test provider -- --include-ignored
+```
+
+The [schema reset test](tests/schema_reset.rs) has a separate destructive scope. Set `OCI8_RESET_USER` and `OCI8_RESET_PASSWORD` for a **second empty disposable schema** with additional view and type creation privileges. It checks the login and refuses a nonempty schema. Run it with `OCI8_TEST=1 cargo test --locked --test schema_reset -- --ignored`.
