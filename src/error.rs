@@ -8,6 +8,7 @@ pub enum Error {
     Invalid(String),
     Unsupported(&'static str),
     Decode(String),
+    Utility(String),
     Database { code: i32, message: String },
 }
 
@@ -38,6 +39,7 @@ impl fmt::Display for Error {
             Self::Invalid(msg) => write!(f, "Invalid Oracle query: {msg}"),
             Self::Unsupported(msg) => f.write_str(msg),
             Self::Decode(msg) => write!(f, "Oracle row conversion failed: {msg}"),
+            Self::Utility(msg) => write!(f, "Oracle utility failed: {msg}"),
             Self::Database { message, .. } => f.write_str(message),
         }
     }

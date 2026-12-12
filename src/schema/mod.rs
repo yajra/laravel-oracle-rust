@@ -2,6 +2,8 @@
 mod column;
 #[cfg(feature = "oci")]
 mod live;
+#[cfg(feature = "oci")]
+mod state;
 use crate::{Error, OracleConfig, Result, Version, config::literal, query::ident};
 pub use column::{Column, Identity, Type};
 #[cfg(feature = "oci")]

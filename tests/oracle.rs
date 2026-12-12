@@ -609,3 +609,35 @@ fn joins_use_the_target_rows_and_preserve_binding_order() -> Result<()> {
     assert_eq!(db.table(&parts.1).count()?, 2);
     Ok(())
 }
+
+#[test]
+#[ignore = "requires Oracle test credentials and original exp and imp clients"]
+fn schema_export_import_omits_rows_and_preserves_existing_files() -> Result<()> {
+    let cfg = config()?;
+    let db = cfg.connect()?;
+    let table = Table::new(&db, |t| {
+        t.integer("id");
+        t.primary(&["id"]);
+        t.string("label", 30);
+    })?;
+    db.table(&table.1)
+        .insert(values!["id"=>1,"label"=>"scratch"])?;
+    let path = std::env::temp_dir().join(format!("{} export.dmp", table.1));
+    cfg.dump_tables(&path, &[&table.1])?;
+    let result = (|| -> Result<()> {
+        assert!(cfg.dump_tables(&path, &[&table.1]).is_err());
+        db.schema().drop_table(&table.1)?;
+        cfg.load_schema(&path)?;
+        assert_eq!(db.schema().column_listing(&table.1)?, ["id", "label"]);
+        assert_eq!(db.table(&table.1).count()?, 0);
+        Ok(())
+    })();
+    std::fs::remove_file(&path).unwrap();
+    result?;
+    let missing = cfg
+        .dump_tables(&path, &[&unique_name("missing")])
+        .unwrap_err();
+    assert!(missing.to_string().contains("EXP-00011"));
+    assert!(!path.exists());
+    Ok(())
+}
