@@ -15,6 +15,31 @@ fn rows<T: FromRow>(db: &Connection, data: &str, query: Query<'_, Connection>) -
 
 #[test]
 #[ignore = "requires Oracle test credentials"]
+fn large_in_and_not_in_lists_filter_across_all_chunks() -> Result<()> {
+    let db = config()?.connect()?;
+    let data = "select 1 id from dual union all select 1000 from dual
+                union all select 1001 from dual union all select 4001 from dual
+                union all select 5000 from dual union all select 5001 from dual";
+    let ids = |filter| {
+        rows::<i64>(
+            &db,
+            data,
+            db.table("sample")
+                .select(["id"])
+                .filter(filter)
+                .order_by("id"),
+        )
+    };
+    assert_eq!(
+        ids(col("id").in_list(1..=5000))?,
+        [1, 1000, 1001, 4001, 5000]
+    );
+    assert_eq!(ids(col("id").not_in_list(1..=5000))?, [5001]);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Oracle test credentials"]
 fn selected_lobs_keep_unicode_and_distinguish_empty_from_null() -> Result<()> {
     use laravel_oracle::Value;
 

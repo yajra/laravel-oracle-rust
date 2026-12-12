@@ -432,6 +432,14 @@ fn json_native_and_clob_paths() -> Result<()> {
         let id = q().insert_get_id(
             values!["options"=>r#"{"tags":["a","b"],"name":"first","active":false}"#],
         )?;
+        if version == Version::V19c {
+            // The CLOB-backed definition must enforce IS JSON even without a native JSON type.
+            let err = q()
+                .insert(values!["options" => "invalid JSON"])
+                .unwrap_err();
+            assert_eq!(err.code(), Some(2290), "{err}");
+            assert_eq!(q().count()?, 1);
+        }
         assert_eq!(
             q().filter(col("options->tags").json_contains(["a", "b"]))
                 .count()?,
