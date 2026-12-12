@@ -1039,3 +1039,53 @@ fn schema_and_table_prefixes_apply_to_generated_triggers_and_sequences() -> Resu
 
 #[path = "oracle/read_only.rs"]
 mod read_only;
+
+#[test]
+#[ignore = "requires a disposable Oracle schema"]
+fn identity_steps_current_defaults_and_empty_inserts() -> Result<()> {
+    use laravel_oracle::schema::Identity;
+    let db = config()?.connect()?;
+    for mode in [Identity::Always, Identity::ByDefault, Identity::OnNull] {
+        let table = Table::new(&db, |t| {
+            t.integer("id")
+                .auto_increment()
+                .generated_as(mode)
+                .starting_value(100)
+                .increment_by(10)
+                .nocache();
+            t.column("run_date", Type::Date).use_current();
+            t.column("observed_at", Type::DateTime).use_current();
+            t.column("run_year", Type::Year).use_current();
+            t.timestamps();
+        })?;
+        let schema = db.schema();
+        assert!(!db.sequence(&format!("{}_id_seq", table.1)).exists()?);
+        assert!(schema.column(&table.1, "id")?.auto_increment);
+        let query = db.table(&table.1);
+        assert_eq!(query.insert_get_id(values![])?, 100);
+        assert_eq!(query.insert_get_id(values![])?, 110);
+        schema.table(&table.1, |t| {
+            t.column("added_at", Type::TimestampTz(Some(6)))
+                .use_current();
+        })?;
+        for (name, expression) in [
+            ("run_date", "CURRENT_DATE"),
+            ("observed_at", "CURRENT_TIMESTAMP"),
+            ("run_year", "EXTRACT(YEAR FROM CURRENT_DATE)"),
+            ("added_at", "CURRENT_TIMESTAMP"),
+        ] {
+            let column = schema.column(&table.1, name)?;
+            assert!(
+                column
+                    .default
+                    .as_deref()
+                    .unwrap()
+                    .to_ascii_uppercase()
+                    .contains(expression),
+                "{column:?}"
+            );
+            assert_eq!(query.clone().filter(col(name).is_null()).count()?, 0);
+        }
+    }
+    Ok(())
+}

@@ -131,7 +131,7 @@ fn migrate(db: &Connection) -> Result<()> {
 }
 ```
 
-`id()` uses an identity column on 12c and later. The 11g path uses a sequence and trigger. `schema().table` adds columns and keys. `columns`, `indexes` and `foreign_keys` return typed metadata. Inspect [the schema module](src/schema) for comments, virtual and invisible columns, Oracle Text indexes, sequence options and constraint handling.
+`id()` uses an identity column on 12c and later. The 11g path uses a sequence and trigger. Both support `t.id().starting_value(100).increment_by(10)`. The `timestamps()` helper creates nullable `timestamp(0)` columns. Use `Type::Timestamp(Some(6))` for microseconds. `schema().table` adds columns and keys. `columns`, `indexes` and `foreign_keys` return typed metadata. Inspect [the schema module](src/schema) for comments, virtual and invisible columns, Oracle Text indexes, sequence options and constraint handling.
 
 Schema-wide operations affect the entire login schema. `drop_all_tables` purges application tables and drops user sequences. `drop_all_views` and `drop_all_types` are separate. These operations require the login's own unprefixed schema. `without_foreign_key_constraints` attempts to restore the original enabled constraints even if the closure fails.
 

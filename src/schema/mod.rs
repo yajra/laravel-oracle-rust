@@ -137,8 +137,10 @@ impl Blueprint {
         self.column(name, Type::Json)
     }
     pub fn timestamps(&mut self) {
-        self.column("created_at", Type::Timestamp(None)).nullable();
-        self.column("updated_at", Type::Timestamp(None)).nullable();
+        self.column("created_at", Type::Timestamp(Some(0)))
+            .nullable();
+        self.column("updated_at", Type::Timestamp(Some(0)))
+            .nullable();
     }
     fn key(&mut self, kind: Kind, columns: &[&str]) -> &mut Key {
         self.keys.push(Key {
@@ -326,6 +328,7 @@ impl Blueprint {
             statements.push(
                 SequenceOptions {
                     start: column.start.unwrap_or(1),
+                    increment: column.step.unwrap_or(1),
                     nocache: column.nocache,
                     ..Default::default()
                 }

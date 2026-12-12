@@ -90,6 +90,7 @@ pub struct Column {
     pub name: String,
     pub kind: Type,
     pub(super) start: Option<i64>,
+    pub(super) step: Option<i64>,
     pub(super) increment: bool,
     pub(super) nocache: bool,
     pub(super) comment: Option<String>,
@@ -107,6 +108,7 @@ impl Column {
             name: name.to_owned(),
             kind,
             start: None,
+            step: None,
             increment: false,
             nocache: false,
             comment: None,
@@ -130,6 +132,11 @@ impl Column {
         self.start = Some(n);
         self
     }
+    /// Set the increment for an identity column or its legacy sequence.
+    pub fn increment_by(&mut self, step: i64) -> &mut Self {
+        self.step = Some(step);
+        self
+    }
     pub fn generated_as(&mut self, identity: Identity) -> &mut Self {
         self.identity = Some(identity);
         self
@@ -146,7 +153,7 @@ impl Column {
         self.default = Some(
             match self.kind {
                 Type::Year => "EXTRACT(YEAR FROM CURRENT_DATE)",
-                Type::Date | Type::DateTime | Type::Time => "CURRENT_DATE",
+                Type::Date | Type::Time => "CURRENT_DATE",
                 _ => "CURRENT_TIMESTAMP",
             }
             .into(),
@@ -170,9 +177,13 @@ impl Column {
         self.invisible = true;
         self
     }
+    fn identity_mode(&self, version: Version) -> Option<Identity> {
+        self.identity.or_else(|| {
+            (self.kind == Type::Id && version >= Version::V12c).then_some(Identity::OnNull)
+        })
+    }
     pub(super) fn needs_sequence(&self, version: Version) -> bool {
-        self.identity.is_none()
-            && (self.increment || (self.kind == Type::Id && version < Version::V12c))
+        self.identity_mode(version).is_none() && (self.increment || self.kind == Type::Id)
     }
     pub(super) fn sql(&self, config: &OracleConfig, changing: Option<bool>) -> Result<String> {
         let version = config.server_version;
@@ -202,9 +213,14 @@ impl Column {
             }
             sql.push_str(&format!(" generated always as ({expr}) virtual"));
         }
-        let identity = self.identity.or_else(|| {
-            (self.kind == Type::Id && version >= Version::V12c).then_some(Identity::OnNull)
-        });
+        let identity = self.identity_mode(version);
+        if self.step == Some(0)
+            || (self.step.is_some() && identity.is_none() && !self.needs_sequence(version))
+        {
+            return Err(Error::Invalid(
+                "increment_by requires an auto-increment column and a nonzero step".into(),
+            ));
+        }
         if let Some(mode) = identity {
             if version < Version::V12c {
                 return Err(Error::Unsupported(
@@ -217,8 +233,18 @@ impl Column {
                 Identity::OnNull => "by default on null",
             };
             sql.push_str(&format!(" generated {mode} as identity"));
+            let mut options = Vec::new();
+            if let Some(step) = self.step {
+                options.push(format!("increment by {step}"));
+            }
             if let Some(start) = self.start {
-                sql.push_str(&format!(" (start with {start})"));
+                options.push(format!("start with {start}"));
+            }
+            if self.nocache {
+                options.push("nocache".into());
+            }
+            if !options.is_empty() {
+                sql.push_str(&format!(" ({})", options.join(" ")));
             }
         } else {
             if let Some(default) = &self.default {
