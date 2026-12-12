@@ -156,6 +156,8 @@ Use `Rule::custom(oracle.unique("users", "email").ignore(id))` or `Rule::custom(
 
 ## Verification
 
+[CI](https://github.com/yajra/laravel-oracle-rust/actions/workflows/ci.yml) runs on pull requests and pushes to `main`. It verifies the packaged crate, tests the release planner and runs the live Oracle tests against a disposable Oracle Free database. The schema reset test has its own user. No database secrets are required.
+
 ```sh
 cargo fmt --all --check
 cargo clippy --workspace --locked --all-targets -- -D warnings
@@ -179,3 +181,9 @@ OCI8_TEST=1 cargo test --locked --test provider -- --include-ignored
 ```
 
 The [schema reset test](tests/schema_reset.rs) has a separate destructive scope. Set `OCI8_RESET_USER` and `OCI8_RESET_PASSWORD` for a **second empty disposable schema** with additional view and type creation privileges. It checks the login and refuses a nonempty schema. Run it with `OCI8_TEST=1 cargo test --locked --test schema_reset -- --ignored`.
+
+## Releases
+
+The first crates.io release requires an API token and a clean commit on `main`. After that release, configure [Trusted Publishing](https://crates.io/docs/trusted-publishing) for `yajra/laravel-oracle-rust`, workflow `publish.yml` and environment `crates-io`.
+
+For later releases, run [Publish crate](https://github.com/yajra/laravel-oracle-rust/actions/workflows/publish.yml) manually on `main`. It selects the next version from Conventional Commits since the last published source commit, runs CI on the selected revision and verifies the versioned package before publishing. Documentation and CI changes alone skip publication.
