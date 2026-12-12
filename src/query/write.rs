@@ -1,0 +1,273 @@
+use super::{Compiler, Error, OracleConfig, Query, Result, Statement, ident};
+use crate::{Value, Values, Version};
+use std::collections::BTreeSet;
+
+fn columns(row: &Values) -> Result<Vec<String>> {
+    let mut seen = BTreeSet::new();
+    row.iter()
+        .map(|(key, _)| {
+            let column = key.split("->").next().unwrap_or_default();
+            if column.is_empty() || column.contains('\0') {
+                return Err(Error::Invalid("expected a column name".into()));
+            }
+            let id = ident(column);
+            if !seen.insert(id.clone()) {
+                return Err(Error::Invalid(format!(
+                    "only one assignment per column is allowed for {column}"
+                )));
+            }
+            Ok(id)
+        })
+        .collect()
+}
+
+fn batch_columns(rows: &[Values]) -> Result<Vec<String>> {
+    let first = rows
+        .first()
+        .filter(|r| !r.is_empty())
+        .ok_or_else(|| Error::Invalid("expected a non-empty batch".into()))?;
+    if first.iter().any(|(k, _)| k.contains("->")) {
+        return Err(Error::Invalid(
+            "JSON paths may only be used for updates".into(),
+        ));
+    }
+    if !rows
+        .iter()
+        .skip(1)
+        .all(|row| row.iter().map(|(k, _)| k).eq(first.iter().map(|(k, _)| k)))
+    {
+        return Err(Error::Invalid(
+            "all rows must have the same ordered columns".into(),
+        ));
+    }
+    columns(first)
+}
+
+impl<D: AsRef<OracleConfig>> Query<'_, D> {
+    fn insert_target(&self) -> Result<String> {
+        self.plan.ensure_writable()?;
+        if self.plan.joined() || !self.plan.filters.is_empty() {
+            return Err(Error::Invalid("inserts require an unfiltered table".into()));
+        }
+        self.db.as_ref().table_name(&self.plan.table)
+    }
+
+    pub fn insert_sql(&self, rows: &[Values]) -> Result<Statement> {
+        let table = self.insert_target()?;
+        let names = batch_columns(rows)?.join(", ");
+        let mut c = Compiler::new(self.db.as_ref());
+        let data = if rows.len() == 1 {
+            let placeholders = rows[0]
+                .iter()
+                .map(|(_, v)| c.bind(v))
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("values ({placeholders})")
+        } else {
+            c.batch(rows, false)
+        };
+        Ok(c.finish(format!("insert into {table} ({names}) {data}")))
+    }
+
+    /// The last placeholder is an OUT parameter and is not part of the input bindings.
+    pub fn insert_get_id_sql(&self, row: &Values, key: &str) -> Result<Statement> {
+        let key = ident(if key.is_empty() { "id" } else { key });
+        let mut stmt = if row.is_empty() {
+            Statement {
+                sql: format!(
+                    "insert into {} ({key}) values(DEFAULT)",
+                    self.insert_target()?
+                ),
+                bindings: vec![],
+            }
+        } else {
+            self.insert_sql(std::slice::from_ref(row))?
+        };
+        stmt.sql.push_str(&format!(
+            " returning {key} into :{}",
+            stmt.bindings.len() + 1
+        ));
+        Ok(stmt)
+    }
+
+    pub fn insert_using_sql(&self, names: &[&str], source: Self) -> Result<Statement> {
+        if names.is_empty() {
+            return Err(Error::Invalid("missing insert columns".into()));
+        }
+        let columns = names
+            .iter()
+            .map(|s| ident(s))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let mut c = Compiler::new(self.db.as_ref());
+        let sql = format!(
+            "insert into {} ({columns}) {}",
+            self.insert_target()?,
+            c.select(&source.plan)?
+        );
+        Ok(c.finish(sql))
+    }
+
+    pub fn insert_or_ignore_sql(&self, rows: &[Values]) -> Result<Statement> {
+        let names = rows
+            .first()
+            .map(|row| row.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>())
+            .unwrap_or_default();
+        let keys = if self.plan.table.eq_ignore_ascii_case("cache") {
+            &["key"][..]
+        } else {
+            &names[..]
+        };
+        self.upsert_sql(rows, keys, &[])
+    }
+
+    pub fn upsert_sql(
+        &self,
+        rows: &[Values],
+        unique_by: &[&str],
+        update: &[&str],
+    ) -> Result<Statement> {
+        let table = self.insert_target()?;
+        let names = batch_columns(rows)?;
+        let keys = unique_by.iter().map(|k| ident(k)).collect::<Vec<_>>();
+        let updates = update
+            .iter()
+            .map(|k| ident(k))
+            .filter(|k| !keys.contains(k))
+            .collect::<Vec<_>>();
+        if keys.is_empty() || keys.iter().chain(&updates).any(|key| !names.contains(key)) {
+            return Err(Error::Invalid(
+                "MERGE requires a key and columns present in the batch".into(),
+            ));
+        }
+        let mut c = Compiler::new(self.db.as_ref());
+        let data = c.batch(rows, true);
+        let source = ident("laravel_source");
+        let target = ident("laravel_target");
+        let on = keys
+            .iter()
+            .map(|key| format!("{source}.{key} = {target}.{key}"))
+            .collect::<Vec<_>>()
+            .join(" and ");
+        let mut sql = format!("merge into {table} {target} using ({data}) {source} on ({on}) ");
+        if !updates.is_empty() {
+            let sets = updates
+                .iter()
+                .map(|key| format!("{key} = {source}.{key}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            sql.push_str(&format!("when matched then update set {sets} "));
+        }
+        let values = names
+            .iter()
+            .map(|name| format!("{source}.{name}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        sql.push_str(&format!(
+            "when not matched then insert ({}) values ({values})",
+            names.join(", ")
+        ));
+        Ok(c.finish(sql))
+    }
+
+    pub fn update_sql(&self, row: &Values) -> Result<Statement> {
+        self.plan.ensure_writable()?;
+        if row.is_empty() {
+            return Err(Error::Invalid("empty update".into()));
+        }
+        let mut c = Compiler::new(self.db.as_ref());
+        let mut sets = Vec::new();
+        for ((key, value), name) in row.iter().zip(columns(row)?) {
+            if key.contains("->") {
+                if c.config.server_version < Version::V19c {
+                    return Err(Error::Unsupported(
+                        "JSON path updates require Oracle 19c or newer.",
+                    ));
+                }
+                let (field, path) = c.field_path(key, false)?;
+                let (bind, format) = match value {
+                    Value::Bool(v) => (c.bind(&Value::Text(v.to_string())), " FORMAT JSON"),
+                    Value::Null => (c.bind(&Value::Text("null".into())), " FORMAT JSON"),
+                    Value::Json(_) => (c.bind(value), " FORMAT JSON"),
+                    _ => (c.bind(value), ""),
+                };
+                sets.push(format!(
+                    "{field} = json_transform({field}, SET {path} = {bind}{format})"
+                ));
+            } else {
+                sets.push(format!("{name} = {}", c.bind(value)));
+            }
+        }
+        self.finish_update(c, sets.join(", "))
+    }
+
+    pub fn increment_sql(&self, column: &str, amount: i64) -> Result<Statement> {
+        self.plan.ensure_writable()?;
+        let mut c = Compiler::new(self.db.as_ref());
+        let column = ident(column);
+        let bind = c.bind(&amount.into());
+        self.finish_update(c, format!("{column} = {column} + {bind}"))
+    }
+
+    fn finish_update(&self, mut c: Compiler<'_>, sets: String) -> Result<Statement> {
+        let table = c.config.aliased_table(&self.plan.table)?;
+        let conditions = if self.plan.joined() {
+            let mut sub = self.plan.clone();
+            let reference = sub.table.split_whitespace().next_back().unwrap_or_default();
+            sub.columns = vec![format!("{reference}.rowid")];
+            format!(" where rowid in ({})", c.select(&sub)?)
+        } else {
+            c.conditions(&self.plan.filters, "where")?
+        };
+        Ok(c.finish(format!("update {table} set {sets}{conditions}")))
+    }
+
+    pub fn delete_sql(&self) -> Result<Statement> {
+        self.plan.ensure_writable()?;
+        let mut c = Compiler::new(self.db.as_ref());
+        let table = c.config.aliased_table(&self.plan.table)?;
+        let joins = c.joins(&self.plan)?;
+        let conditions = c.conditions(&self.plan.filters, "where")?;
+        let sql = if self.plan.joined() {
+            format!("delete (select * from {table}{joins}{conditions})")
+        } else {
+            format!("delete from {table}{conditions}")
+        };
+        Ok(c.finish(sql))
+    }
+
+    pub fn truncate_sql(&self, cascade: bool) -> Result<Statement> {
+        let suffix = if cascade && self.db.as_ref().server_version >= Version::V12c {
+            " cascade"
+        } else {
+            ""
+        };
+        Ok(Statement {
+            sql: format!("truncate table {}{suffix}", self.insert_target()?),
+            bindings: vec![],
+        })
+    }
+}
+
+impl Compiler<'_> {
+    fn batch(&mut self, rows: &[Values], aliases: bool) -> String {
+        rows.iter()
+            .map(|row| {
+                let params = row
+                    .iter()
+                    .map(|(name, v)| {
+                        let placeholder = self.bind(v);
+                        if aliases {
+                            format!("{placeholder} as {}", ident(name))
+                        } else {
+                            placeholder
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!("select {params} from dual")
+            })
+            .collect::<Vec<_>>()
+            .join(" union all ")
+    }
+}

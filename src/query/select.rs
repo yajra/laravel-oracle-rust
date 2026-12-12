@@ -1,0 +1,410 @@
+use super::{
+    Compiler, Error, OracleConfig, Order, Predicate, Query, Result, Statement, expression::alias,
+    ident,
+};
+use crate::Version;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Join {
+    Inner,
+    Left,
+    Right,
+    Cross,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Lock {
+    Update,
+    NoWait,
+    SkipLocked,
+    Wait(u32),
+}
+
+#[derive(Clone, Debug)]
+struct Joining {
+    kind: Join,
+    table: String,
+    subquery: Option<Box<Select>>,
+    on: Option<Predicate>,
+    lateral: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+pub(super) struct Select {
+    pub table: String,
+    pub columns: Vec<String>,
+    pub filters: Vec<Predicate>,
+    pub distinct: bool,
+    joins: Vec<Joining>,
+    from: Option<Box<Select>>,
+    groups: Vec<String>,
+    havings: Vec<Predicate>,
+    orders: Vec<Order>,
+    unions: Vec<(bool, Select)>,
+    limit: Option<u64>,
+    offset: Option<u64>,
+    group_limit: Option<(u64, String)>,
+    lock: Option<Lock>,
+}
+impl Select {
+    pub(super) fn new(table: &str) -> Self {
+        Self {
+            table: table.to_owned(),
+            ..Self::default()
+        }
+    }
+    pub(super) fn joined(&self) -> bool {
+        !self.joins.is_empty()
+    }
+    pub(super) fn ensure_writable(&self) -> Result<()> {
+        if self.from.is_some()
+            || !self.unions.is_empty()
+            || !self.groups.is_empty()
+            || !self.havings.is_empty()
+            || self.group_limit.is_some()
+        {
+            return Err(Error::Invalid(
+                "cannot write to a derived, grouped or union query".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl<D: AsRef<OracleConfig>> Query<'_, D> {
+    pub fn select(mut self, columns: impl IntoIterator<Item = impl Into<String>>) -> Self {
+        self.plan.columns = columns.into_iter().map(Into::into).collect();
+        self
+    }
+    pub fn distinct(mut self) -> Self {
+        self.plan.distinct = true;
+        self
+    }
+    pub fn filter(mut self, condition: Predicate) -> Self {
+        self.plan.filters.push(condition);
+        self
+    }
+    pub fn group_by(mut self, column: &str) -> Self {
+        self.plan.groups.push(column.into());
+        self
+    }
+    pub fn having(mut self, condition: Predicate) -> Self {
+        self.plan.havings.push(condition);
+        self
+    }
+    pub fn order_by(mut self, order: impl Into<Order>) -> Self {
+        self.plan.orders.push(order.into());
+        self
+    }
+    pub fn limit(mut self, n: u64) -> Self {
+        self.plan.limit = Some(n);
+        self
+    }
+    pub fn offset(mut self, n: u64) -> Self {
+        self.plan.offset = Some(n);
+        self
+    }
+    pub fn group_limit(mut self, n: u64, column: &str) -> Self {
+        self.plan.group_limit = Some((n, column.into()));
+        self
+    }
+    pub fn lock(mut self, mode: Lock) -> Self {
+        self.plan.lock = Some(mode);
+        self
+    }
+    pub fn lock_for_update(self) -> Self {
+        self.lock(Lock::Update)
+    }
+    pub fn shared_lock(self) -> Self {
+        self.lock_for_update()
+    }
+    pub fn join(mut self, kind: Join, table: &str, on: Predicate) -> Self {
+        self.plan.joins.push(Joining {
+            kind,
+            table: table.into(),
+            subquery: None,
+            on: Some(on),
+            lateral: false,
+        });
+        self
+    }
+    pub fn cross_join(mut self, table: &str) -> Self {
+        self.plan.joins.push(Joining {
+            kind: Join::Cross,
+            table: table.into(),
+            subquery: None,
+            on: None,
+            lateral: false,
+        });
+        self
+    }
+    pub fn from_sub(mut self, sub: Self, alias: &str) -> Self {
+        self.plan.table = alias.into();
+        self.plan.from = Some(Box::new(sub.plan));
+        self
+    }
+    pub fn join_sub(mut self, kind: Join, sub: Self, alias: &str, on: Predicate) -> Self {
+        self.plan.joins.push(Joining {
+            kind,
+            table: alias.into(),
+            subquery: Some(Box::new(sub.plan)),
+            on: Some(on),
+            lateral: false,
+        });
+        self
+    }
+    pub fn join_lateral(mut self, kind: Join, sub: Self, alias: &str) -> Self {
+        self.plan.joins.push(Joining {
+            kind,
+            table: alias.into(),
+            subquery: Some(Box::new(sub.plan)),
+            on: None,
+            lateral: true,
+        });
+        self
+    }
+    pub fn union(mut self, other: Self) -> Self {
+        self.plan.unions.push((false, other.plan));
+        self
+    }
+    pub fn union_all(mut self, other: Self) -> Self {
+        self.plan.unions.push((true, other.plan));
+        self
+    }
+
+    pub fn count_sql(&self) -> Result<Statement> {
+        let mut plan = self.plan.clone();
+        plan.orders.clear();
+        plan.limit = None;
+        plan.offset = None;
+        plan.lock = None;
+        let mut c = Compiler::new(self.db.as_ref());
+        let sql = c.select(&plan)?;
+        Ok(c.finish(format!(
+            "select count(*) as \"AGGREGATE\" from ({sql}) \"LARAVEL_COUNT\""
+        )))
+    }
+
+    #[cfg(feature = "oci")]
+    pub(crate) fn pagination_field(&self) -> Option<&'static str> {
+        if self.plan.group_limit.is_some() {
+            Some("laravel_row")
+        } else if (self.db.as_ref().server_version < Version::V12c || self.plan.lock.is_some())
+            && (self.plan.limit.is_some() || self.plan.offset.is_some())
+            && !(self.plan.limit == Some(1) && self.plan.offset.is_none())
+            && legacy_columns(&self.plan.columns) == "t2.*"
+        {
+            Some("rn")
+        } else {
+            None
+        }
+    }
+}
+
+impl Compiler<'_> {
+    fn source(&mut self, q: &Select) -> Result<String> {
+        if let Some(sub) = &q.from {
+            Ok(format!(
+                "({}) {}",
+                self.select(sub)?,
+                ident(&format!("{}{}", self.config.prefix, q.table))
+            ))
+        } else {
+            self.config.aliased_table(&q.table)
+        }
+    }
+
+    pub(super) fn joins(&mut self, q: &Select) -> Result<String> {
+        let mut sql = String::new();
+        for join in &q.joins {
+            let kind = match join.kind {
+                Join::Left => "left",
+                Join::Right => "right",
+                Join::Cross => "cross",
+                Join::Inner => "inner",
+            };
+            if join.lateral && self.config.server_version < Version::V12c {
+                return Err(Error::Unsupported(
+                    "Lateral joins are only supported by Oracle 12c and newer.",
+                ));
+            }
+            if (join.kind == Join::Cross && join.on.is_some())
+                || (join.lateral && !matches!(join.kind, Join::Inner | Join::Left))
+            {
+                return Err(Error::Invalid("invalid join kind".into()));
+            }
+            sql.push_str(&format!(" {kind} join "));
+            if join.lateral {
+                sql.push_str("lateral ");
+            }
+            if let Some(sub) = &join.subquery {
+                sql.push_str(&format!(
+                    "({}) {}",
+                    self.select(sub)?,
+                    ident(&format!("{}{}", self.config.prefix, join.table))
+                ));
+            } else {
+                sql.push_str(&self.config.aliased_table(&join.table)?);
+            }
+            if join.lateral {
+                sql.push_str(" on 1 = 1");
+            }
+            if let Some(on) = &join.on {
+                sql.push_str(&format!(" on {}", self.predicate(on)?));
+            }
+        }
+        Ok(sql)
+    }
+
+    fn order(&self, q: &Select) -> Result<String> {
+        if q.orders.is_empty() {
+            return Ok(String::new());
+        }
+        let orders = q
+            .orders
+            .iter()
+            .map(|order| match order {
+                Order::By(col, desc) => Ok(format!(
+                    "{} {}",
+                    self.column(&col.0)?,
+                    if *desc { "desc" } else { "asc" }
+                )),
+                Order::Random => Ok("DBMS_RANDOM.RANDOM".to_owned()),
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Ok(format!(" order by {}", orders.join(", ")))
+    }
+
+    fn projection(&self, q: &Select) -> Result<String> {
+        if q.columns.is_empty() {
+            return Ok("*".to_owned());
+        }
+        q.columns
+            .iter()
+            .map(|name| {
+                let (name, alias) = alias(name);
+                let mut field = self.column(name)?;
+                if let Some(alias) = alias {
+                    field.push_str(&format!(" as {}", ident(alias)));
+                }
+                Ok(field)
+            })
+            .collect::<Result<Vec<_>>>()
+            .map(|cols| cols.join(", "))
+    }
+
+    pub(super) fn select(&mut self, q: &Select) -> Result<String> {
+        let modern = self.config.server_version >= Version::V12c && q.lock.is_none();
+        let mut sql = "select ".to_owned();
+        if modern
+            && q.unions.is_empty()
+            && q.group_limit.is_none()
+            && let Some(limit) = q.limit
+        {
+            sql.push_str(&format!("/*+ FIRST_ROWS({limit}) */ "));
+        }
+        if q.distinct {
+            sql.push_str("distinct ");
+        }
+        let mut projection = self.projection(q)?;
+        let mut order = self.order(q)?;
+        if let Some((_, column)) = &q.group_limit {
+            if !q.unions.is_empty() || q.lock.is_some() {
+                return Err(Error::Invalid(
+                    "group limits cannot be combined with unions or locks".into(),
+                ));
+            }
+            if projection == "*" {
+                let name = q.table.split_whitespace().next_back().unwrap_or_default();
+                projection = self.column(&format!("{name}.*"))?;
+            }
+            if order.is_empty() {
+                order = " order by null".into();
+            }
+            projection.push_str(&format!(
+                ", row_number() over (partition by {}{order}) as \"LARAVEL_ROW\"",
+                self.column(column)?
+            ));
+            order.clear();
+        }
+        sql.push_str(&format!("{projection} from {}", self.source(q)?));
+        sql.push_str(&self.joins(q)?);
+        sql.push_str(&self.conditions(&q.filters, "where")?);
+        if !q.groups.is_empty() {
+            let groups = q
+                .groups
+                .iter()
+                .map(|name| self.column(name))
+                .collect::<Result<Vec<_>>>()?;
+            sql.push_str(&format!(" group by {}", groups.join(", ")));
+        }
+        sql.push_str(&self.conditions(&q.havings, "having")?);
+        if !q.unions.is_empty() {
+            sql = format!("({sql})");
+            for (all, other) in &q.unions {
+                let op = if *all { "union all" } else { "union" };
+                sql.push_str(&format!(" {op} ({})", self.select(other)?));
+            }
+        }
+        sql.push_str(&order);
+        let offset = q.offset.unwrap_or_default();
+        if let Some((limit, _)) = q.group_limit {
+            let end = checked_end(offset, limit)?;
+            sql = format!("select * from ({sql}) \"LARAVEL_TABLE\" where \"LARAVEL_ROW\" <= {end}");
+            if offset > 0 {
+                sql.push_str(&format!(" and \"LARAVEL_ROW\" > {offset}"));
+            }
+            sql.push_str(" order by \"LARAVEL_ROW\"");
+        } else if q.limit.is_some() || q.offset.is_some() {
+            if modern {
+                sql.push_str(&format!(" offset {offset} rows"));
+                if let Some(limit) = q.limit {
+                    sql.push_str(&format!(" fetch next {limit} rows only"));
+                }
+            } else if q.limit == Some(1) && q.offset.is_none() {
+                sql = format!("select * from ({sql}) where rownum = 1");
+            } else {
+                let start = checked_end(offset, 1)?;
+                let constraint = match q.limit {
+                    Some(n) => format!("between {start} and {}", checked_end(offset, n)?),
+                    None => format!(">= {start}"),
+                };
+                sql = format!(
+                    "select {} from ( select rownum AS \"rn\", t1.* from ({sql}) t1 ) t2 where t2.\"rn\" {constraint}",
+                    legacy_columns(&q.columns)
+                );
+            }
+        }
+        if let Some(lock) = q.lock {
+            sql.push_str(" for update");
+            match lock {
+                Lock::Update => (),
+                Lock::NoWait => sql.push_str(" nowait"),
+                Lock::SkipLocked => sql.push_str(" skip locked"),
+                Lock::Wait(n) => sql.push_str(&format!(" wait {n}")),
+            }
+        }
+        Ok(sql)
+    }
+}
+
+fn checked_end(offset: u64, count: u64) -> Result<u64> {
+    offset
+        .checked_add(count)
+        .ok_or_else(|| Error::Invalid("pagination overflow".into()))
+}
+
+fn legacy_columns(columns: &[String]) -> String {
+    if columns.is_empty() {
+        return "t2.*".into();
+    }
+    let mut names = Vec::new();
+    for column in columns {
+        let (name, alias) = alias(column);
+        if name.contains('*') || (name.contains("->") && alias.is_none()) {
+            return "t2.*".into();
+        }
+        let name = alias.unwrap_or_else(|| name.rsplit('.').next().unwrap_or(name));
+        names.push(format!("t2.{}", ident(name)));
+    }
+    names.join(", ")
+}

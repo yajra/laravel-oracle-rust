@@ -1,0 +1,12 @@
+id	1
+inserted	[["1","Alice",null],["2","Bruno","15"],["3","Abby","30"]]
+page	["Abby"]
+sensitive	0
+split	3
+empty	0
+updated	1
+merged	[["1","Alice","12"],["2","Bruno","99"],["3","Abby","30"],["5","Dana","77"]]
+rollback	["Alice","Bruno","Abby","Dana"]
+deleted	1
+final	[["1","Alice","12"],["2","Bruno","99"],["5","Dana","77"]]
+lobs	[true,true]

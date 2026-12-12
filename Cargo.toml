@@ -1,0 +1,33 @@
+[package]
+name = "laravel-oracle-rust"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.99"
+description = "Oracle database access and query building for Laravel for Rust"
+license = "MIT"
+repository = "https://github.com/yajra/laravel-oracle-rust"
+include = ["src/**", "README.md", "LICENSE.md", "examples/**", "tests/**"]
+
+[lib]
+name = "laravel_oracle"
+
+[features]
+default = ["laravel"]
+oci = ["dep:oracle"]
+laravel = ["oci", "dep:laravel"]
+
+[dependencies]
+laravel = { package = "laravel-rust", version = "0.3.0", default-features = false, optional = true }
+oracle = { version = "0.6.3", optional = true }
+serde = { version = "1", features = ["derive"] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+
+[profile.dev]
+debug = false
+incremental = false
+
+[[example]]
+name = "connect"
+required-features = ["oci"]

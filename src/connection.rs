@@ -1,0 +1,342 @@
+//! Native Oracle execution. A connection and its transaction stay on the same worker.
+use crate::{
+    Error, FromRow, OracleConfig, Query, Result, Row, Statement, Value, Values, col,
+    config::session_sql,
+};
+use oracle::{
+    Connector, InitParams, SqlValue,
+    sql_type::{OracleType, ToSql},
+};
+use std::{
+    cell::Cell,
+    panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
+};
+
+impl From<oracle::Error> for Error {
+    fn from(e: oracle::Error) -> Self {
+        Self::Database {
+            code: e.oci_code().unwrap_or_default(),
+            message: e.to_string(),
+        }
+    }
+}
+
+impl ToSql for Value {
+    fn oratype(&self, _: &oracle::Connection) -> oracle::Result<OracleType> {
+        Ok(match self {
+            Self::Null => OracleType::Varchar2(1),
+            Self::Integer(_) | Self::Float(_) | Self::Bool(_) => OracleType::Number(0, 0),
+            Self::Bytes(_) => OracleType::BLOB,
+            Self::Clob(_) => OracleType::CLOB,
+            Self::Text(v) | Self::Json(v) if v.len() > 3999 => OracleType::CLOB,
+            Self::Text(v) | Self::Json(v) => OracleType::Varchar2(v.len().max(1) as u32),
+        })
+    }
+    fn to_sql(&self, val: &mut SqlValue<'_>) -> oracle::Result<()> {
+        match self {
+            Self::Null => val.set_null(),
+            Self::Integer(n) => n.to_sql(val),
+            Self::Bool(b) => i32::from(*b).to_sql(val),
+            Self::Float(n) => n.to_sql(val),
+            Self::Bytes(v) => v.to_sql(val),
+            Self::Text(s) | Self::Clob(s) | Self::Json(s) => s.to_sql(val),
+        }
+    }
+}
+
+pub(crate) fn params(values: &[Value]) -> Vec<&dyn ToSql> {
+    values.iter().map(|v| v as &dyn ToSql).collect()
+}
+
+pub(crate) fn decode_row(row: oracle::Row) -> Result<Row> {
+    let mut fields = Vec::with_capacity(row.column_info().len());
+    for (index, info) in row.column_info().iter().enumerate() {
+        let value = match info.oracle_type() {
+            OracleType::BLOB | OracleType::Raw(_) | OracleType::LongRaw => {
+                Value::from(row.get::<_, Option<Vec<u8>>>(index)?)
+            }
+            OracleType::Boolean => Value::from(row.get::<_, Option<bool>>(index)?),
+            _ => Value::from(row.get::<_, Option<String>>(index)?),
+        };
+        fields.push((info.name().to_owned(), value));
+    }
+    Ok(Row::new(fields))
+}
+
+/// A single session. Use `transaction` to group writes and `table` to build queries.
+pub struct Connection {
+    pub(crate) raw: oracle::Connection,
+    config: OracleConfig,
+    depth: Cell<u32>,
+}
+
+impl AsRef<OracleConfig> for Connection {
+    fn as_ref(&self) -> &OracleConfig {
+        &self.config
+    }
+}
+
+impl OracleConfig {
+    pub fn connect(&self) -> Result<Connection> {
+        let descriptor = self.descriptor()?;
+        if !self.charset.is_empty() && !self.charset.eq_ignore_ascii_case("AL32UTF8") {
+            return Err(Error::Config("the native Rust driver uses AL32UTF8".into()));
+        }
+        if let Some(dir) = std::env::var_os("OCI_LIB_DIR") {
+            InitParams::new().oracle_client_lib_dir(dir)?.init()?;
+        }
+        let mut connector = Connector::new(&self.username, &self.password, descriptor);
+        if self.external_auth {
+            connector = Connector::new("", "", self.descriptor()?);
+            connector.external_auth(true);
+        }
+        let raw = connector.connect()?;
+        Connection::from_native(raw, self.clone())
+    }
+}
+
+impl Connection {
+    /// Wrap an existing rust-oracle connection, including one acquired from an application pool.
+    pub fn from_native(mut raw: oracle::Connection, config: OracleConfig) -> Result<Self> {
+        raw.set_autocommit(false);
+        if let Some(sql) = config.session_sql()? {
+            raw.execute(&sql, &[])?;
+        }
+        Ok(Self {
+            raw,
+            config,
+            depth: Cell::new(0),
+        })
+    }
+    pub fn native(&self) -> &oracle::Connection {
+        &self.raw
+    }
+    pub fn config(&self) -> &OracleConfig {
+        &self.config
+    }
+    pub fn table(&self, name: &str) -> Query<'_, Self> {
+        Query::new(self, name)
+    }
+
+    pub fn set_session_vars(&self, vars: &[(&str, &str)]) -> Result<()> {
+        let vars = vars
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect::<Vec<_>>();
+        if let Some(sql) = session_sql(&vars)? {
+            self.raw.execute(&sql, &[])?;
+        }
+        Ok(())
+    }
+    pub fn set_date_format(&self, format: &str) -> Result<()> {
+        self.set_session_vars(&[
+            ("NLS_DATE_FORMAT", format),
+            ("NLS_TIMESTAMP_FORMAT", format),
+        ])
+    }
+    pub fn set_schema(&mut self, schema: &str) -> Result<()> {
+        self.set_session_vars(&[("CURRENT_SCHEMA", schema)])?;
+        self.config.schema = Some(schema.into());
+        Ok(())
+    }
+    pub fn schema_name(&self) -> &str {
+        if !self.config.prefix_schema.is_empty() {
+            &self.config.prefix_schema
+        } else {
+            self.config
+                .schema
+                .as_deref()
+                .unwrap_or(&self.config.username)
+        }
+    }
+    pub fn server_version(&self) -> Result<String> {
+        self.raw
+            .query_row_as("select banner from v$version where rownum = 1", &[])
+            .map_err(Into::into)
+    }
+    pub fn thread_count(&self) -> Result<Option<u64>> {
+        match self.raw.query_row_as("select count(*) from v$session", &[]) {
+            Ok(n) => Ok(Some(n)),
+            Err(e) if e.oci_code() == Some(942) => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+    pub fn use_case_insensitive_session(&self) -> Result<()> {
+        self.set_session_vars(&[("NLS_COMP", "LINGUISTIC"), ("NLS_SORT", "BINARY_CI")])
+    }
+    pub fn use_case_sensitive_session(&self) -> Result<()> {
+        self.set_session_vars(&[("NLS_COMP", "BINARY"), ("NLS_SORT", "BINARY")])
+    }
+
+    /// Native Oracle placeholders are positional (:1, :2, ...).
+    pub fn select<T: FromRow>(&self, sql: &str, values: &[Value]) -> Result<Vec<T>> {
+        self.raw
+            .query(sql, &params(values))?
+            .map(|row| T::from_row(decode_row(row?)?))
+            .collect()
+    }
+
+    /// Process results as they arrive, without collecting the entire result set.
+    pub fn each<T: FromRow>(
+        &self,
+        sql: &str,
+        values: &[Value],
+        mut f: impl FnMut(T) -> Result<()>,
+    ) -> Result<()> {
+        for row in self.raw.query(sql, &params(values))? {
+            f(T::from_row(decode_row(row?)?)?)?;
+        }
+        Ok(())
+    }
+
+    pub fn execute(&self, sql: &str, values: &[Value]) -> Result<u64> {
+        self.write(|| {
+            let mut stmt = self.raw.statement(sql).lob_locator().build()?;
+            stmt.execute(&params(values))?;
+            Ok(stmt.row_count()?)
+        })
+    }
+    fn execute_statement(&self, sql: Statement) -> Result<u64> {
+        self.execute(&sql.sql, &sql.bindings)
+    }
+
+    pub(crate) fn write<T>(&self, f: impl FnOnce() -> Result<T>) -> Result<T> {
+        let result = f();
+        if self.depth.get() == 0 {
+            if result.is_ok() {
+                self.raw.commit()?;
+            } else {
+                self.raw.rollback()?;
+            }
+        }
+        result
+    }
+
+    /// Outside a transaction, each successful write commits. Nested calls use Oracle savepoints.
+    pub fn transaction<T>(&self, f: impl FnOnce(&Self) -> Result<T>) -> Result<T> {
+        let depth = self.depth.get();
+        let savepoint = format!("laravel_oracle_{depth}");
+        if depth > 0 {
+            self.raw.execute(&format!("savepoint {savepoint}"), &[])?;
+        }
+        self.depth.set(depth + 1);
+        let result = catch_unwind(AssertUnwindSafe(|| f(self)));
+        self.depth.set(depth);
+        if !matches!(result, Ok(Ok(_))) {
+            let rolled_back = if depth == 0 {
+                self.raw.rollback()
+            } else {
+                self.raw
+                    .execute(&format!("rollback to savepoint {savepoint}"), &[])
+                    .map(|_| ())
+            };
+            if let Err(panic) = result {
+                resume_unwind(panic);
+            }
+            rolled_back?;
+        } else if depth == 0 {
+            self.raw.commit()?;
+        }
+        match result {
+            Ok(result) => result,
+            Err(panic) => resume_unwind(panic),
+        }
+    }
+
+    fn returning(&self, sql: Statement) -> Result<i64> {
+        self.write(|| {
+            let mut binds = params(&sql.bindings);
+            let out = OracleType::Number(19, 0);
+            binds.push(&out);
+            let mut stmt = self.raw.statement(&sql.sql).lob_locator().build()?;
+            stmt.execute(&binds)?;
+            let ids: Vec<i64> = stmt.returned_values(binds.len())?;
+            ids.into_iter()
+                .next()
+                .ok_or_else(|| Error::Decode("insert did not return a key".into()))
+        })
+    }
+}
+
+impl Query<'_, Connection> {
+    pub fn get<T: FromRow>(&self) -> Result<Vec<T>> {
+        let stmt = self.to_sql()?;
+        let hidden = self.pagination_field();
+        self.db
+            .raw
+            .query(&stmt.sql, &params(&stmt.bindings))?
+            .map(|row| {
+                let mut row = decode_row(row?)?;
+                if let Some(name) = hidden {
+                    row.strip_pagination(name);
+                }
+                T::from_row(row)
+            })
+            .collect()
+    }
+    pub fn first<T: FromRow>(&self) -> Result<Option<T>> {
+        Ok(self.clone().limit(1).get()?.into_iter().next())
+    }
+    pub fn find<T: FromRow>(&self, id: impl Into<Value>) -> Result<Option<T>> {
+        self.clone().filter(col("id").eq(id)).first()
+    }
+    pub fn exists(&self) -> Result<bool> {
+        Ok(self.first::<Row>()?.is_some())
+    }
+    pub fn pluck<T: FromRow>(&self, column: &str) -> Result<Vec<T>> {
+        self.clone().select([column]).get()
+    }
+    pub fn value<T: FromRow>(&self, column: &str) -> Result<Option<T>> {
+        self.clone().select([column]).first()
+    }
+    pub fn count(&self) -> Result<u64> {
+        let sql = self.count_sql()?;
+        Ok(self.db.raw.query_row_as(&sql.sql, &params(&sql.bindings))?)
+    }
+    pub fn insert(&self, values: Values) -> Result<u64> {
+        self.insert_many(&[values])
+    }
+    pub fn insert_many(&self, rows: &[Values]) -> Result<u64> {
+        if rows.is_empty() {
+            return Ok(0);
+        }
+        self.db.execute_statement(self.insert_sql(rows)?)
+    }
+    pub fn insert_get_id(&self, row: Values) -> Result<i64> {
+        self.insert_returning(row, "id")
+    }
+    pub fn insert_returning(&self, row: Values, key: &str) -> Result<i64> {
+        self.db.returning(self.insert_get_id_sql(&row, key)?)
+    }
+    pub fn insert_using(&self, names: &[&str], source: Self) -> Result<u64> {
+        self.db
+            .execute_statement(self.insert_using_sql(names, source)?)
+    }
+    pub fn insert_or_ignore(&self, rows: &[Values]) -> Result<u64> {
+        if rows.is_empty() {
+            return Ok(0);
+        }
+        self.db.execute_statement(self.insert_or_ignore_sql(rows)?)
+    }
+    pub fn upsert(&self, rows: &[Values], keys: &[&str], update: &[&str]) -> Result<u64> {
+        if rows.is_empty() {
+            return Ok(0);
+        }
+        self.db
+            .execute_statement(self.upsert_sql(rows, keys, update)?)
+    }
+    pub fn update(&self, values: Values) -> Result<u64> {
+        self.db.execute_statement(self.update_sql(&values)?)
+    }
+    pub fn increment(&self, column: &str, amount: i64) -> Result<u64> {
+        self.db
+            .execute_statement(self.increment_sql(column, amount)?)
+    }
+    pub fn delete(&self) -> Result<u64> {
+        self.db.execute_statement(self.delete_sql()?)
+    }
+    pub fn truncate(&self, cascade: bool) -> Result<()> {
+        self.db.execute_statement(self.truncate_sql(cascade)?)?;
+        Ok(())
+    }
+}
