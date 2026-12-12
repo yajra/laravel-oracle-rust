@@ -6,17 +6,24 @@ Laravel for Rust 0.3 has a [fixed set of database drivers](https://github.com/la
 
 ## Run the example
 
-Use Rust 1.99 or newer. Install Oracle Client or Instant Client for your machine's architecture. If the client is outside the library search path, set `OCI_LIB_DIR` to the directory containing the client libraries. The Rust application needs no PHP installation.
+Use Rust 1.99 or newer and install Oracle Client or Instant Client for your machine's architecture. Both examples query Oracle's `DUAL` table. A login with `CREATE SESSION` is sufficient on Oracle Free. Leave `DB_PREFIX` and `DB_SCHEMA_PREFIX` empty.
 
-Set `DB_USERNAME` and `DB_PASSWORD` in your environment. From this repository, run the following with the address and version of your Oracle service.
+From the repository root, create your local settings file once. Skip the copy if you already have a `.env`.
 
 ```sh
-export DB_HOST=127.0.0.1 DB_PORT=1521 DB_SERVICE_NAME=FREEPDB1 DB_SERVER_VERSION=23ai
-cargo run --locked --no-default-features --features oci --example connect
-APP_ENV=local cargo run --locked --example laravel -- serve --host 127.0.0.1 --port 8099
+cp -n .env.example .env
+chmod 600 .env
 ```
 
-The first example prints `[(42, "HELLO")]`. The second starts a local server. From another terminal, run `curl http://127.0.0.1:8099/api/oracle` and expect `[{"dummy":"X"}]`. These examples query Oracle's `DUAL` table and require an empty `DB_PREFIX`.
+Set `DB_USERNAME` and `DB_PASSWORD` in `.env`. The [example settings](.env.example) target `127.0.0.1:1521/FREEPDB1`. Adjust `DB_HOST`, `DB_PORT`, `DB_SERVICE_NAME` and `DB_SERVER_VERSION` for your database. For a SID, clear `DB_SERVICE_NAME` and use `DB_DATABASE`. You can also set `DB_TNS` directly. If the client is outside the library search path, set `OCI_LIB_DIR` to the directory containing the client libraries.
+
+```sh
+cargo run --locked --example laravel -- serve --host 127.0.0.1 --port 8099
+```
+
+In another terminal, run `curl http://127.0.0.1:8099/api/oracle` and expect `[{"dummy":"X"}]`. Laravel reads `.env` at startup. Restart the server after editing it. Exported variables take precedence over values in the file.
+
+The standalone OCI example reads process variables only. With the same connection settings exported in your shell, run `cargo run --locked --no-default-features --features oci --example connect` and expect `[(42, "HELLO")]`.
 
 ## Use in another application
 
@@ -74,6 +81,7 @@ The provider reads Laravel's environment, including its loaded `.env`. The stand
 | `DB_HOST`, `DB_PORT` | Use a single host or comma-separated hosts with failover. Port defaults to 1521. |
 | `DB_SERVICE_NAME`, `DB_DATABASE` | Use the service name when set. Otherwise the database is a SID. |
 | `DB_USERNAME`, `DB_PASSWORD`, `DB_CHARSET` | The native driver uses AL32UTF8. Set `external_auth` on the typed configuration for external authentication. |
+| `OCI_LIB_DIR` | The client library directory is used when OCI is first initialized in the process. |
 | `DB_PREFIX`, `DB_SCHEMA_PREFIX`, `ORA_MAX_NAME_LEN` | Table prefix, schema qualification and generated object name limit. The limit defaults to 30 bytes. |
 | `DB_SERVER_VERSION` | SQL compatibility defaults to `11g`. The other feature levels are `12c`, `12cR2`, `19c`, `21c` and `23ai`. Configure the server you target. |
 | `DB_EDITION` | Defaults to `ora$base`. An empty value omits the edition. |
