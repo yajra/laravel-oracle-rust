@@ -1,0 +1,24 @@
+[package]
+name = "oracle-main"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.99"
+publish = false
+
+[workspace]
+
+[dependencies]
+laravel-rust = { version = "=0.3.0", default-features = false, features = ["database-oracle"] }
+laravel-oracle-rust = { path = "../.." }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+
+[patch.crates-io]
+laravel-rust = { path = "../vendor/laravel-rust" }
+laravel-rust-database = { path = "../vendor/laravel-rust-database" }
+laravel-rust-queue = { path = "../vendor/laravel-rust-queue" }
+
+[profile.dev]
+debug = false
+incremental = false

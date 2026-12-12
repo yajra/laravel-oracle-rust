@@ -1,0 +1,1901 @@
+--- a/laravel-rust/Cargo.toml
++++ b/laravel-rust/Cargo.toml
+@@ -50,6 +50,7 @@
+ all-features = true
+
+ [features]
++database-oracle = ["database", "laravel_database/database-oracle"]
+ database = [
+     "dep:fake",
+     "dep:laravel-rust-model-macros",
+--- a/laravel-rust/src/cache/database.rs
++++ b/laravel-rust/src/cache/database.rs
+@@ -82,6 +82,14 @@
+
+     fn values(&self) -> Result<Builder> {
+         Ok(self.connection()?.table(self.table.as_str()))
++    }
++
++    // Oracle stores cache values as CLOBs, which cannot be used as equality keys.
++    fn matches_value(&self, current: &str) -> Result<crate::db::Condition> {
++        Ok(match self.connection()?.driver() {
++            Driver::Oracle => crate::db::raw!("dbms_lob.compare(\"VALUE\", to_clob({current})) = 0").into(),
++            _ => col("value").eq(current),
++        })
+     }
+
+     fn locks(&self) -> Result<Builder> {
+@@ -229,7 +237,7 @@
+
+             let updated = values
+                 .clone()
+-                .filter(col("value").eq(current))
++                .filter(self.matches_value(&current)?)
+                 .update(values! { value: value.to_string() })
+                 .await?;
+             if updated > 0 {
+@@ -264,7 +272,7 @@
+
+         let swapped = self
+             .values()?
+-            .filter(col("key").eq(key) & col("value").eq(current) & col("expiration").gt(now()))
++            .filter(col("key").eq(key) & self.matches_value(current)? & col("expiration").gt(now()))
+             .update(values! { value: new, expiration: self.value_expiration(ttl)? })
+             .await?;
+
+--- a/laravel-rust/src/db/provider.rs
++++ b/laravel-rust/src/db/provider.rs
+@@ -18,6 +18,22 @@
+     }
+
+     async fn boot(&self, app: &crate::container::Container) -> Result<()> {
++        #[cfg(feature = "database-oracle")]
++        if app.config().database.default == "oracle" {
++            let config = app.config();
++            let connection = config.database.connections.get("oracle");
++            if !matches!(connection.map(|c| &c.source), Some(crate::config::database::Source::Url(url)) if url == "oracle:")
++            {
++                return Err(crate::error::fail(
++                    "unset DATABASE_URL for DB_CONNECTION=oracle and use DB_TNS or DB_HOST and DB_SERVICE_NAME",
++                ));
++            }
++            if connection.is_some_and(|c| c.read.is_some() || c.write.is_some()) {
++                return Err(crate::error::fail(
++                    "the Oracle provider manages endpoints. Unset DB_READ_HOSTS and DB_WRITE_URL",
++                ));
++            }
++        }
+         if app.built::<migrations::refresh::RefreshDatabase>().is_none() {
+             return Ok(());
+         }
+--- a/laravel-rust/src/foundation/mod.rs
++++ b/laravel-rust/src/foundation/mod.rs
+@@ -1020,6 +1020,11 @@
+     config_files: Vec<ConfigFile>,
+     providers: &Providers,
+ ) -> Result<(Arc<Config>, DotEnv), StartupError> {
++    #[cfg(feature = "database-oracle")]
++    if env.get::<String>("DB_CONNECTION").as_deref() == Some("oracle") {
++        // The service provider supplies the OCI settings. Keep credentials out of the URL.
++        env.set_fallbacks([("DATABASE_URL", "oracle:")]);
++    }
+     let mut config = Config::from_env(&env);
+     for provider in providers.iter() {
+         provider.provider.config(&mut config, &env);
+--- a/laravel-rust/src/lib.rs
++++ b/laravel-rust/src/lib.rs
+@@ -75,6 +75,7 @@
+ #[cfg(all(
+     feature = "database",
+     not(any(
++        feature = "database-oracle",
+         feature = "database-sqlite",
+         feature = "database-postgres",
+         feature = "database-mysql"
+--- a/laravel-rust/src/validation/database.rs
++++ b/laravel-rust/src/validation/database.rs
+@@ -405,6 +405,7 @@
+ /// A column cast to text, so an ID from the request matches integer, UUID, and text keys.
+ fn text(driver: Driver, column: &str) -> Expr {
+     let text = match driver {
++        Driver::Oracle => "varchar2(4000)",
+         Driver::MySql | Driver::MariaDb => "char",
+         _ => "text",
+     };
+--- a/laravel-rust-database/Cargo.toml
++++ b/laravel-rust-database/Cargo.toml
+@@ -28,6 +28,7 @@
+ repository = "https://github.com/laravel/rust-framework"
+
+ [features]
++database-oracle = ["database", "dep:oracle"]
+ database = [
+     "dep:async-stream",
+     "dep:fake",
+@@ -138,6 +139,10 @@
+ ]
+ optional = true
+ default-features = false
++
++[dependencies.oracle]
++version = "0.6.3"
++optional = true
+
+ [dependencies.percent-encoding]
+ version = "2"
+--- a/laravel-rust-database/src/db/builder/compile.rs
++++ b/laravel-rust-database/src/db/builder/compile.rs
+@@ -1,5 +1,7 @@
+ //! A single-pass compiler that turns statement trees into SQL and bindings. Each difference
+ //! between dialects is a `match` on the driver.
++
++mod oracle;
+
+ use std::fmt::Write as _;
+ use std::sync::Arc;
+@@ -92,6 +94,11 @@
+     };
+     match statement {
+         Statement::Select(query) => compiler.select(query)?,
++        Statement::Exists(query) if driver == Driver::Oracle => {
++            compiler.sql.push_str("select case when exists (");
++            compiler.select(query)?;
++            compiler.sql.push_str(") then 1 else 0 end as \"EXISTS\" from dual");
++        }
+         Statement::Exists(query) => {
+             compiler.sql.push_str("select exists(");
+             compiler.select(query)?;
+@@ -150,6 +157,10 @@
+ impl Parameters for Vec<Value<'static>> {
+     fn write(&mut self, driver: Driver, sql: &mut String, value: Value<'static>) {
+         match driver {
++            Driver::Oracle => {
++                self.push(value);
++                let _ = write!(sql, ":{}", self.len());
++            }
+             Driver::Postgres => {
+                 self.push(widened(value));
+                 let _ = write!(sql, "${}", self.len());
+@@ -202,6 +213,11 @@
+             None => self.select_body(query)?,
+         }
+         self.order_by(&query.order_by, union.is_some())?;
++        if self.driver == Driver::Oracle && query.lock.is_some() && (query.limit.is_some() || query.offset.is_some()) {
++            return Err(crate::error::fail(
++                "Oracle cannot combine row limiting with FOR UPDATE; use first() or lock by key",
++            ));
++        }
+         self.limit_offset(query.limit, query.offset);
+         if let Some(lock) = query.lock {
+             self.lock(lock);
+@@ -264,7 +280,7 @@
+
+     /// SQLite rejects parenthesized union members, so it selects from each as a subquery.
+     fn union_member(&mut self, member: impl FnOnce(&mut Self) -> Result<()>) -> Result<()> {
+-        if self.driver == Driver::Sqlite {
++        if matches!(self.driver, Driver::Sqlite | Driver::Oracle) {
+             self.sql.push_str("select * from ");
+         }
+         self.parenthesized(member)
+@@ -303,12 +319,21 @@
+     }
+
+     fn limit_offset(&mut self, limit: Option<u64>, offset: Option<u64>) {
++        if self.driver == Driver::Oracle {
++            if let Some(offset) = offset {
++                let _ = write!(self.sql, " offset {offset} rows");
++            }
++            if let Some(limit) = limit {
++                let _ = write!(self.sql, " fetch next {limit} rows only");
++            }
++            return;
++        }
+         match (limit, offset) {
+             (Some(limit), _) => {
+                 let _ = write!(self.sql, " limit {limit}");
+             }
+             (None, Some(_)) => match self.driver {
+-                Driver::Postgres => {}
++                Driver::Postgres | Driver::Oracle => {}
+                 Driver::MySql | Driver::MariaDb => self.sql.push_str(" limit 18446744073709551615"),
+                 Driver::Sqlite => self.sql.push_str(" limit -1"),
+             },
+@@ -326,7 +351,7 @@
+             return;
+         }
+         self.sql.push_str(match (self.driver, lock.strength, lock.wait) {
+-            (_, Strength::Update, _) => " for update",
++            (_, Strength::Update, _) | (Driver::Oracle, Strength::Share, _) => " for update",
+             (Driver::Postgres, Strength::Share, _)
+             | (Driver::MySql, Strength::Share, Wait::Fail | Wait::SkipLocked) => " for share",
+             (_, Strength::Share, _) => " lock in share mode",
+@@ -343,18 +368,21 @@
+             SourceKind::Table { name, alias } => {
+                 self.sql.push_str(&name.quoted(self.driver));
+                 if let Some(alias) = alias {
+-                    self.sql.push_str(" as ");
++                    self.sql
++                        .push_str(if self.driver == Driver::Oracle { " " } else { " as " });
+                     self.identifier(alias);
+                 }
+             }
+             SourceKind::Subquery { query, alias } => {
+                 self.parenthesized(|compiler| compiler.select(query))?;
+-                self.sql.push_str(" as ");
++                self.sql
++                    .push_str(if self.driver == Driver::Oracle { " " } else { " as " });
+                 self.identifier(alias);
+             }
+             SourceKind::Union { all, queries } => {
+                 self.parenthesized(|compiler| compiler.union(*all, queries))?;
+-                self.sql.push_str(" as ");
++                self.sql
++                    .push_str(if self.driver == Driver::Oracle { " " } else { " as " });
+                 self.identifier(union_alias(queries));
+             }
+             SourceKind::Raw(raw) => self.raw(raw)?,
+@@ -483,6 +511,14 @@
+         if right.is_null_value() {
+             return self.is_null(left, !negated);
+         }
++        if self.driver == Driver::Oracle {
++            self.sql.push_str("decode(");
++            self.expr(left)?;
++            self.sql.push_str(", ");
++            self.expr(right)?;
++            self.sql.push_str(if negated { ", 1, 0) = 1" } else { ", 1, 0) = 0" });
++            return Ok(());
++        }
+         let mysql = matches!(self.driver, Driver::MySql | Driver::MariaDb);
+         if mysql && !negated {
+             self.sql.push_str("not (");
+@@ -493,7 +529,7 @@
+             (Driver::Postgres, true) => " is not distinct from ",
+             (Driver::Sqlite, false) => " is not ",
+             (Driver::Sqlite, true) => " is ",
+-            (Driver::MySql | Driver::MariaDb, _) => " <=> ",
++            (Driver::MySql | Driver::MariaDb | Driver::Oracle, _) => " <=> ",
+         });
+         self.operand(right, operand)?;
+         if mysql && !negated {
+@@ -505,6 +541,17 @@
+
+     fn is_in(&mut self, expr: &Expr, list: &List, negated: bool) -> Result<()> {
+         match list {
++            List::Items(items) if self.driver == Driver::Oracle && items.len() > 1000 => {
++                self.sql.push('(');
++                for (index, chunk) in items.chunks(1000).enumerate() {
++                    self.separator(index, if negated { " and " } else { " or " });
++                    self.expr(expr)?;
++                    self.sql.push_str(if negated { " not in (" } else { " in (" });
++                    self.list(chunk.iter())?;
++                    self.sql.push(')');
++                }
++                self.sql.push(')');
++            }
+             List::Items(items) if items.is_empty() => {
+                 self.sql.push_str(if negated { "1 = 1" } else { "0 = 1" });
+             }
+@@ -538,6 +585,7 @@
+     fn like(&mut self, expr: &Expr, pattern: &Expr, escape: Escape, case: Case, negated: bool) -> Result<()> {
+         let not = if negated { " not" } else { "" };
+         match self.driver {
++            Driver::Oracle => self.oracle_like(expr, pattern, escape, case, negated)?,
+             Driver::Postgres => {
+                 self.cast_operand(expr)?;
+                 let operator = match case {
+@@ -603,7 +651,7 @@
+         let operand = match self.driver {
+             Driver::Postgres if values.iter().all(|value| is_json_scalar(value)) => Operand::Jsonb,
+             Driver::MySql | Driver::MariaDb => Operand::BooleanText,
+-            Driver::Postgres | Driver::Sqlite => Operand::Plain,
++            Driver::Postgres | Driver::Sqlite | Driver::Oracle => Operand::Plain,
+         };
+         self.json_read(path, operand == Operand::Jsonb)?;
+
+@@ -631,7 +679,7 @@
+             ExprKind::Value(value) => self.bind(value.clone()),
+             // MySQL names the incoming row with the alias the insert gives it, and MariaDB has no row alias...
+             ExprKind::Excluded(column) => match self.driver {
+-                Driver::Postgres | Driver::MySql | Driver::Sqlite => {
++                Driver::Postgres | Driver::MySql | Driver::Sqlite | Driver::Oracle => {
+                     self.identifier("excluded");
+                     self.sql.push('.');
+                     self.identifier(column);
+@@ -642,6 +690,13 @@
+                     self.sql.push(')');
+                 }
+             },
++            ExprKind::Binary(left, Arithmetic::Remainder, right) if self.driver == Driver::Oracle => {
++                self.sql.push_str("mod(");
++                self.expr(left)?;
++                self.sql.push_str(", ");
++                self.expr(right)?;
++                self.sql.push(')');
++            }
+             ExprKind::Binary(left, arithmetic, right) => {
+                 self.arithmetic_operand(left, *arithmetic, false)?;
+                 self.sql.push_str(match arithmetic {
+@@ -660,6 +715,7 @@
+                 self.sql.push_str("cast(avg(");
+                 self.expr(expr)?;
+                 self.sql.push_str(match self.driver {
++                    Driver::Oracle => ") as binary_double)",
+                     Driver::Postgres => ") as double precision)",
+                     Driver::MySql | Driver::MariaDb => ") as double)",
+                     Driver::Sqlite => ") as real)",
+@@ -695,9 +751,10 @@
+                     self.expr(right)?;
+                     self.sql.push(')');
+                 }
+-                Driver::MySql | Driver::Sqlite => return Err(vectors_unsupported()),
++                Driver::MySql | Driver::Sqlite | Driver::Oracle => return Err(vectors_unsupported()),
+             },
+             ExprKind::Random => self.sql.push_str(match self.driver {
++                Driver::Oracle => "dbms_random.value",
+                 Driver::Postgres | Driver::Sqlite => "random()",
+                 Driver::MySql | Driver::MariaDb => "rand()",
+             }),
+@@ -761,6 +818,7 @@
+
+     fn function(&mut self, function: Function, expr: &Expr) -> Result<()> {
+         match self.driver {
++            Driver::Oracle => self.oracle_function(function, expr)?,
+             Driver::Postgres => match function {
+                 Function::Date | Function::Time => {
+                     self.cast_operand(expr)?;
+@@ -804,6 +862,13 @@
+     fn json_read(&mut self, path: &JsonPath, jsonb: bool) -> Result<()> {
+         let (column, json) = (&path.column, path.keys.as_slice());
+         match self.driver {
++            Driver::Oracle => {
++                self.sql.push_str("json_value(");
++                self.column_name(column);
++                self.sql.push_str(", ");
++                self.json_path(json)?;
++                self.sql.push(')');
++            }
+             Driver::Postgres => {
+                 self.column_name(column);
+                 if jsonb {
+@@ -899,6 +964,7 @@
+         // A missing path makes containment NULL, which `not` keeps NULL. `coalesce` makes it...
+         // false, so the negation matches those rows, as it does on SQLite...
+         match self.driver {
++            Driver::Oracle => return Err(crate::error::fail("use Oracle JSON_EXISTS for JSON containment")),
+             Driver::Postgres => {
+                 let json = value.to_encoded_json()?;
+                 self.sql.push_str("coalesce(");
+@@ -973,6 +1039,11 @@
+             ));
+         };
+         match self.driver {
++            Driver::Oracle => {
++                self.sql.push_str("json_exists(");
++                self.json_document_and_path(expr)?;
++                self.sql.push(')');
++            }
+             Driver::Postgres => {
+                 let (kind, test) = match last {
+                     JsonKey::Key(_) => ("object", "jsonb_exists"),
+@@ -1016,6 +1087,7 @@
+             return Err(crate::error::fail("`db::search` needs at least one column"));
+         }
+         match self.driver {
++            Driver::Oracle => return Err(crate::error::fail("use Oracle Text for full-text search")),
+             Driver::Postgres => {
+                 let query = match search.mode {
+                     SearchMode::Natural => "plainto_tsquery",
+@@ -1079,7 +1151,7 @@
+                 self.bind(Value::Text(Some(text.into())));
+                 self.sql.push(')');
+             }
+-            Driver::MySql | Driver::Sqlite => return Err(vectors_unsupported()),
++            Driver::MySql | Driver::Sqlite | Driver::Oracle => return Err(vectors_unsupported()),
+         }
+
+         Ok(())
+@@ -1087,6 +1159,13 @@
+
+     fn json_length(&mut self, expr: &Expr) -> Result<()> {
+         match self.driver {
++            Driver::Oracle => {
++                self.sql.push_str("json_value(");
++                let path = self.json_document(expr)?;
++                self.sql.push_str(", ");
++                self.json_path_with_method(path, ".size()")?;
++                self.sql.push_str(" returning number");
++            }
+             Driver::Postgres => {
+                 self.sql.push_str("jsonb_array_length(");
+                 self.jsonb_at(expr, None)?;
+@@ -1105,8 +1184,12 @@
+         Ok(())
+     }
+
+-    /// A MySQL and SQLite path literal, such as `'$."options"[0]'`.
++    /// A SQL/JSON path literal, such as `'$."options"[0]'`.
+     fn json_path(&mut self, json: &[JsonKey]) -> Result<()> {
++        self.json_path_with_method(json, "")
++    }
++
++    fn json_path_with_method(&mut self, json: &[JsonKey], method: &'static str) -> Result<()> {
+         self.sql.push_str("'$");
+         for key in json {
+             match key {
+@@ -1118,6 +1201,7 @@
+                 }
+             }
+         }
++        self.sql.push_str(method);
+         self.sql.push('\'');
+
+         Ok(())
+@@ -1164,6 +1248,17 @@
+
+     fn json_write(&mut self, name: &str, writes: &[(&[JsonKey], &Expr)]) -> Result<()> {
+         match self.driver {
++            Driver::Oracle => {
++                self.sql.push_str("json_transform(");
++                self.identifier(name);
++                for (path, value) in writes {
++                    self.sql.push_str(", set ");
++                    self.json_path(path)?;
++                    self.sql.push_str(" = ");
++                    self.expr(value)?;
++                }
++                self.sql.push(')');
++            }
+             Driver::Postgres => {
+                 self.sql.push_str(&"jsonb_set(".repeat(writes.len()));
+                 self.identifier(name);
+@@ -1261,6 +1356,11 @@
+             })
+             .collect::<Result<Vec<_>>>()?;
+
++        if self.driver == Driver::Oracle
++            && let Conflict::Update { unique_by, updates } = conflict
++        {
++            return self.oracle_merge(table, &names, &rows, unique_by, updates);
++        }
+         self.sql.push_str(match (&conflict, self.driver) {
+             (Conflict::Ignore, Driver::MySql | Driver::MariaDb) => "insert ignore into ",
+             (Conflict::Ignore, Driver::Sqlite) => "insert or ignore into ",
+@@ -1274,6 +1374,14 @@
+         )?;
+         if columns.is_empty() {
+             match self.driver {
++                Driver::Oracle => {
++                    let Returning::Id(column) = returning else {
++                        return Err(crate::error::fail("an Oracle insert needs a column or a generated key"));
++                    };
++                    self.sql.push_str(" (");
++                    self.identifier(column);
++                    self.sql.push_str(") values (default)");
++                }
+                 Driver::Postgres | Driver::Sqlite if rows.len() == 1 => self.sql.push_str(" default values"),
+                 Driver::Postgres | Driver::Sqlite => {
+                     return Err(crate::error::fail(
+@@ -1294,10 +1402,15 @@
+                 self.separator(index, ", ");
+                 self.identifier(name);
+             }
+-            self.sql.push_str(") values ");
+-            for (index, row) in rows.iter().enumerate() {
+-                self.separator(index, ", ");
+-                self.parenthesized(|compiler| compiler.list(row.iter().copied()))?;
++            if self.driver == Driver::Oracle && rows.len() > 1 {
++                self.sql.push_str(") ");
++                self.oracle_rows(&names, &rows)?;
++            } else {
++                self.sql.push_str(") values ");
++                for (index, row) in rows.iter().enumerate() {
++                    self.separator(index, ", ");
++                    self.parenthesized(|compiler| compiler.list(row.iter().copied()))?;
++                }
+             }
+         }
+
+@@ -1316,6 +1429,7 @@
+                     return Err(crate::error::fail("`upsert` needs at least one column to update"));
+                 }
+                 match self.driver {
++                    Driver::Oracle => unreachable!("Oracle upserts use MERGE"),
+                     Driver::Postgres | Driver::Sqlite => {
+                         self.sql.push_str(" on conflict ");
+                         self.parenthesized(|compiler| compiler.list(unique_by))?;
+@@ -1333,11 +1447,19 @@
+             Returning::Id(column) => {
+                 self.sql.push_str(" returning ");
+                 self.identifier(column);
++                if self.driver == Driver::Oracle {
++                    self.sql.push_str(" into :laravel_id");
++                }
+             }
+             Returning::Row(columns) if self.driver.returns_inserted_rows() => {
+                 self.returning_columns(columns);
+             }
+-            Returning::Row(_) => return Err(crate::error::fail("MySQL can't return an inserted row")),
++            Returning::Row(_) => {
++                return Err(crate::error::fail(format!(
++                    "{} can't return an inserted row",
++                    self.driver
++                )));
++            }
+         }
+
+         Ok(())
+@@ -1422,7 +1544,7 @@
+     fn truncate(&mut self, table: &Source) -> Result<()> {
+         self.sql.push_str(match self.driver {
+             Driver::Postgres => "truncate ",
+-            Driver::MySql | Driver::MariaDb => "truncate table ",
++            Driver::MySql | Driver::MariaDb | Driver::Oracle => "truncate table ",
+             Driver::Sqlite => "delete from ",
+         });
+         self.table("truncate", table, false)?;
+@@ -1446,7 +1568,8 @@
+         };
+         self.sql.push_str(&name.quoted(self.driver));
+         if let Some(table_alias) = table_alias.as_ref().filter(|_| alias) {
+-            self.sql.push_str(" as ");
++            self.sql
++                .push_str(if self.driver == Driver::Oracle { " " } else { " as " });
+             self.identifier(table_alias);
+         }
+
+--- a/laravel-rust-database/src/db/builder/execute.rs
++++ b/laravel-rust-database/src/db/builder/execute.rs
+@@ -703,7 +703,52 @@
+     /// Fails when the rows have different columns or when the query fails.
+     #[track_caller]
+     pub fn insert_or_ignore<R: IntoRows>(&self, rows: R) -> impl Future<Output = Result<u64>> + use<R> {
+-        self.insert_rows(&rows.into_rows(), Conflict::Ignore)
++        use futures_util::future::Either;
++
++        let rows = rows.into_rows();
++        let oracle = self.on.connection().ok().filter(|c| c.driver() == Driver::Oracle);
++        let Some(connection) = oracle else {
++            return Either::Left(self.insert_rows(&rows, Conflict::Ignore));
++        };
++
++        // Oracle's IGNORE_ROW_ON_DUPKEY_INDEX hint requires a specific index. Laravel
++        // accepts any unique key. Validate the whole batch and skip only ORA-00001.
++        let valid = (rows.len() > 1).then(|| {
++            compile(
++                Driver::Oracle,
++                Statement::Insert {
++                    table: &self.select.from,
++                    rows: &rows,
++                    conflict: Conflict::Fail,
++                    returning: Returning::Nothing,
++                },
++            )
++            .map(|_| ())
++        });
++        let inserts: Vec<_> = rows
++            .chunks(1)
++            .map(|row| self.insert_rows(row, Conflict::Fail))
++            .collect();
++        Either::Right(async move {
++            valid.transpose()?;
++            let batch = inserts.len() > 1;
++            let run = async move {
++                let mut affected = 0;
++                for insert in inserts {
++                    match insert.await {
++                        Ok(count) => affected += count,
++                        Err(error) if crate::db::is_unique_violation(&error) => {}
++                        Err(error) => return Err(error),
++                    }
++                }
++                Ok(affected)
++            };
++            if batch {
++                connection.transaction(async move |_| run.await).await
++            } else {
++                run.await
++            }
++        })
+     }
+
+     /// Insert rows, and update the existing rows that conflict with them on the `unique_by`
+@@ -946,7 +991,7 @@
+     /// Run the query and return its first row, with what maps it.
+     #[track_caller]
+     pub(crate) fn first_row(mut self) -> impl Future<Output = Result<Option<(Row, RowReader)>>> + use<M> {
+-        self.select.limit = Some(1);
++        self.select = self.limited(1);
+         let query = self.prepare(Statement::Select(&self.select));
+         let reader = query.row_reader();
+         async move { Ok(query.select_one().await?.map(|row| (row, reader))) }
+@@ -1116,7 +1161,13 @@
+
+     fn limited(&self, limit: u64) -> Select {
+         let mut query = self.select.clone();
+-        query.limit = Some(limit);
++        // FETCH FIRST and FOR UPDATE are mutually exclusive on Oracle. The OCI
++        // worker fetches exactly one row for a locking first(), including SKIP LOCKED.
++        if limit == 1 && query.lock.is_some() && self.on.connection().is_ok_and(|c| c.driver() == Driver::Oracle) {
++            query.limit = None;
++        } else {
++            query.limit = Some(limit);
++        }
+         query
+     }
+
+--- a/laravel-rust-database/src/db/connection.rs
++++ b/laravel-rust-database/src/db/connection.rs
+@@ -81,6 +81,11 @@
+         &self.entry.config
+     }
+
++    #[cfg(any(
++        feature = "database-sqlite",
++        feature = "database-postgres",
++        feature = "database-mysql"
++    ))]
+     /// Where writes go: a test's own database, the writer's first URL, or the connection's source.
+     pub(crate) fn writer_source(&self) -> crate::config::database::Source {
+         self.entry.writer_source()
+@@ -318,6 +323,7 @@
+     /// Returns an error when the query fails, or the server returns no version.
+     pub async fn server_version(&self) -> Result<String> {
+         let sql = match self.driver() {
++            Driver::Oracle => "SELECT banner FROM v$version WHERE rownum = 1",
+             Driver::Sqlite => "SELECT sqlite_version()",
+             Driver::Postgres | Driver::MySql | Driver::MariaDb => "SELECT version()",
+         };
+--- a/laravel-rust-database/src/db/driver/error.rs
++++ b/laravel-rust-database/src/db/driver/error.rs
+@@ -180,7 +180,9 @@
+             return false;
+         };
+         match driver {
+-            Driver::Postgres => matches!(server.kind, ErrorKind::Deadlock | ErrorKind::SerializationFailure),
++            Driver::Postgres | Driver::Oracle => {
++                matches!(server.kind, ErrorKind::Deadlock | ErrorKind::SerializationFailure)
++            }
+             Driver::MySql | Driver::MariaDb => {
+                 matches!(server.mysql_errno, Some(1020 | 1205 | 1213))
+             }
+@@ -194,7 +196,7 @@
+             Driver::MySql | Driver::MariaDb => self
+                 .as_server_error()
+                 .is_some_and(|server| matches!(server.mysql_errno, Some(1020 | 1213))),
+-            Driver::Postgres | Driver::Sqlite => false,
++            Driver::Postgres | Driver::Sqlite | Driver::Oracle => false,
+         }
+     }
+
+@@ -212,7 +214,7 @@
+         match driver {
+             Driver::Postgres => server.code.as_deref() == Some("3D000"),
+             Driver::MySql | Driver::MariaDb => server.mysql_errno == Some(1049),
+-            Driver::Sqlite => false,
++            Driver::Sqlite | Driver::Oracle => false,
+         }
+     }
+ }
+--- a/laravel-rust-database/src/db/driver/mod.rs
++++ b/laravel-rust-database/src/db/driver/mod.rs
+@@ -4,6 +4,8 @@
+ #[cfg(feature = "database-mysql")]
+ pub(crate) mod mysql;
+ pub(crate) mod options;
++#[cfg(feature = "database-oracle")]
++pub(crate) mod oracle;
+ #[cfg(feature = "database-postgres")]
+ pub(crate) mod postgres;
+ #[cfg(feature = "database-sqlite")]
+@@ -276,6 +278,8 @@
+     MySql(mysql::MySqlRow),
+     #[cfg(feature = "database-sqlite")]
+     Sqlite(sqlite::SqliteRow),
++    #[cfg(feature = "database-oracle")]
++    Oracle(oracle::OracleRow),
+ }
+
+ /// A live physical connection to one enabled backend.
+@@ -286,6 +290,8 @@
+     MySql(mysql::MySqlConn),
+     #[cfg(feature = "database-sqlite")]
+     Sqlite(sqlite::SqliteConn),
++    #[cfg(feature = "database-oracle")]
++    Oracle(oracle::OracleConn),
+ }
+
+ impl DriverConn {
+@@ -299,6 +305,8 @@
+     ) -> BoxFuture<'a, Result<Self, DatabaseError>> {
+         Box::pin(async move {
+             match options {
++                #[cfg(feature = "database-oracle")]
++                DriverOptions::Oracle => oracle::OracleConn::connect(deadline).await.map(Self::Oracle),
+                 #[cfg(feature = "database-postgres")]
+                 DriverOptions::Postgres(options) => {
+                     postgres::PgConn::connect(options, deadline).await.map(Self::Postgres)
+@@ -323,6 +331,8 @@
+             Self::MySql(conn) => conn.is_closed(),
+             #[cfg(feature = "database-sqlite")]
+             Self::Sqlite(conn) => conn.is_closed(),
++            #[cfg(feature = "database-oracle")]
++            Self::Oracle(conn) => conn.is_closed(),
+         }
+     }
+
+@@ -335,6 +345,8 @@
+                 Self::MySql(conn) => conn.ping().await,
+                 #[cfg(feature = "database-sqlite")]
+                 Self::Sqlite(conn) => conn.ping().await,
++                #[cfg(feature = "database-oracle")]
++                Self::Oracle(conn) => conn.ping().await,
+             }
+         })
+     }
+@@ -348,6 +360,8 @@
+                 Self::MySql(conn) => conn.close().await,
+                 #[cfg(feature = "database-sqlite")]
+                 Self::Sqlite(conn) => conn.close().await,
++                #[cfg(feature = "database-oracle")]
++                Self::Oracle(conn) => conn.close().await,
+             }
+         })
+     }
+@@ -361,6 +375,8 @@
+                 Self::MySql(conn) => conn.execute_simple(sql).await,
+                 #[cfg(feature = "database-sqlite")]
+                 Self::Sqlite(conn) => conn.execute_simple(sql).await,
++                #[cfg(feature = "database-oracle")]
++                Self::Oracle(conn) => conn.execute_simple(sql).await,
+             }
+         })
+     }
+@@ -390,6 +406,11 @@
+                 .query_all(sql, params, time_precision, persistent)
+                 .await
+                 .map(|rows| rows.into_iter().map(DriverRow::Sqlite).collect()),
++            #[cfg(feature = "database-oracle")]
++            Self::Oracle(conn) => conn
++                .query_all(sql, params, time_precision, persistent)
++                .await
++                .map(|rows| rows.into_iter().map(DriverRow::Oracle).collect()),
+         }
+     }
+
+@@ -418,6 +439,11 @@
+                 .query_one(sql, params, time_precision, persistent)
+                 .await
+                 .map(|row| row.map(DriverRow::Sqlite)),
++            #[cfg(feature = "database-oracle")]
++            Self::Oracle(conn) => conn
++                .query_one(sql, params, time_precision, persistent)
++                .await
++                .map(|row| row.map(DriverRow::Oracle)),
+         }
+     }
+
+@@ -440,6 +466,8 @@
+             Self::MySql(conn) => conn.execute(sql, params, time_precision, persistent).await,
+             #[cfg(feature = "database-sqlite")]
+             Self::Sqlite(conn) => conn.execute(sql, params, time_precision, persistent).await,
++            #[cfg(feature = "database-oracle")]
++            Self::Oracle(conn) => conn.execute(sql, params, time_precision, persistent).await,
+         }
+     }
+
+@@ -468,6 +496,11 @@
+                 .returning(sql, params, time_precision, limit)
+                 .await
+                 .map(|(rows, modified)| (rows.into_iter().map(DriverRow::Sqlite).collect(), modified)),
++            #[cfg(feature = "database-oracle")]
++            Self::Oracle(conn) => conn
++                .returning(sql, params, time_precision, limit)
++                .await
++                .map(|(rows, modified)| (rows.into_iter().map(DriverRow::Oracle).collect(), modified)),
+         }
+     }
+
+@@ -501,6 +534,12 @@
+                     .map(|(rows, res)| (rows.into_iter().map(DriverRow::Sqlite).collect(), res))
+                     .collect()
+             }),
++            #[cfg(feature = "database-oracle")]
++            Self::Oracle(conn) => conn.query_result_sets(sql, params, time_precision).await.map(|sets| {
++                sets.into_iter()
++                    .map(|(rows, res)| (rows.into_iter().map(DriverRow::Oracle).collect(), res))
++                    .collect()
++            }),
+         }
+     }
+
+@@ -512,6 +551,8 @@
+             Self::MySql(conn) => conn.column_names(sql).await,
+             #[cfg(feature = "database-sqlite")]
+             Self::Sqlite(conn) => conn.column_names(sql).await,
++            #[cfg(feature = "database-oracle")]
++            Self::Oracle(conn) => conn.column_names(sql).await,
+         }
+     }
+
+@@ -530,6 +571,8 @@
+             Self::MySql(conn) => conn.query_stream(sql, params, time_precision).await,
+             #[cfg(feature = "database-sqlite")]
+             Self::Sqlite(conn) => conn.query_stream(sql, params, time_precision).await,
+-        }
+-    }
+-}
++            #[cfg(feature = "database-oracle")]
++            Self::Oracle(conn) => conn.query_stream(sql, params, time_precision).await,
++        }
++    }
++}
+--- a/laravel-rust-database/src/db/driver/options.rs
++++ b/laravel-rust-database/src/db/driver/options.rs
+@@ -21,6 +21,8 @@
+ /// Resolved, ready-to-connect options for one enabled driver.
+ #[derive(Clone, Debug)]
+ pub(crate) enum DriverOptions {
++    #[cfg(feature = "database-oracle")]
++    Oracle,
+     #[cfg(feature = "database-postgres")]
+     Postgres(PostgresOptions),
+     #[cfg(feature = "database-mysql")]
+@@ -50,6 +52,8 @@
+                 Some("mariadb") => Some(Driver::MariaDb),
+                 #[cfg(feature = "database-sqlite")]
+                 Some("sqlite") => Some(Driver::Sqlite),
++                #[cfg(feature = "database-oracle")]
++                Some("oracle") => Some(Driver::Oracle),
+                 _ => None,
+             },
+             _ => None,
+@@ -65,6 +69,15 @@
+         };
+
+         match driver {
++            #[cfg(feature = "database-oracle")]
++            Driver::Oracle => {
++                if host.is_some() || !matches!(source, Source::Url(url) if url == "oracle:") {
++                    return Err(crate::error::fail(
++                        "use oracle: and configure Oracle through OracleServiceProvider",
++                    ));
++                }
++                Ok(Self::Oracle)
++            }
+             #[cfg(feature = "database-postgres")]
+             Driver::Postgres => {
+                 let mut options = match source {
+@@ -108,7 +121,8 @@
+             #[cfg(not(all(
+                 feature = "database-postgres",
+                 feature = "database-mysql",
+-                feature = "database-sqlite"
++                feature = "database-sqlite",
++                feature = "database-oracle"
+             )))]
+             _ => Err(crate::error::fail("database connection uses a disabled driver")),
+         }
+@@ -124,6 +138,8 @@
+             Self::MySql { mariadb: false, .. } => Driver::MySql,
+             #[cfg(feature = "database-sqlite")]
+             Self::Sqlite(_) => Driver::Sqlite,
++            #[cfg(feature = "database-oracle")]
++            Self::Oracle => Driver::Oracle,
+         }
+     }
+
+@@ -133,6 +149,7 @@
+             (a, b),
+             (Driver::Postgres, Driver::Postgres)
+                 | (Driver::Sqlite, Driver::Sqlite)
++                | (Driver::Oracle, Driver::Oracle)
+                 | (Driver::MySql | Driver::MariaDb, Driver::MySql | Driver::MariaDb)
+         )
+     }
+@@ -152,6 +169,8 @@
+             }),
+             #[cfg(feature = "database-sqlite")]
+             Self::Sqlite(_) => None,
++            #[cfg(feature = "database-oracle")]
++            Self::Oracle => None,
+         }
+     }
+ }
+--- a/laravel-rust-database/src/db/identifier.rs
++++ b/laravel-rust-database/src/db/identifier.rs
+@@ -73,14 +73,18 @@
+     // column would match nothing instead of failing. It never reads a backtick-quoted name that way...
+     let quote = match driver {
+         Driver::MySql | Driver::MariaDb | Driver::Sqlite => '`',
+-        Driver::Postgres => '"',
++        Driver::Postgres | Driver::Oracle => '"',
+     };
+     sql.push(quote);
+     for c in name.chars() {
+         if c == quote {
+             sql.push(quote);
+         }
+-        sql.push(c);
++        sql.push(if driver == Driver::Oracle {
++            c.to_ascii_uppercase()
++        } else {
++            c
++        });
+     }
+     sql.push(quote);
+ }
+--- a/laravel-rust-database/src/db/literal.rs
++++ b/laravel-rust-database/src/db/literal.rs
+@@ -95,7 +95,7 @@
+         Literal::Null => "NULL".into(),
+         Literal::Boolean(value) => match driver {
+             Driver::Postgres => if value { "TRUE" } else { "FALSE" }.into(),
+-            Driver::MySql | Driver::MariaDb | Driver::Sqlite => if value { "1" } else { "0" }.into(),
++            Driver::MySql | Driver::MariaDb | Driver::Sqlite | Driver::Oracle => if value { "1" } else { "0" }.into(),
+         },
+         // Parentheses keep a negative number after a minus, as in `10-(-5)`, from starting a comment...
+         Literal::Integer(value) if value < 0 => format!("({value})"),
+@@ -114,12 +114,13 @@
+                 // An introducer, unlike `CONVERT`, takes the collation of the column it's compared with...
+                 Driver::MySql | Driver::MariaDb => format!("_utf8mb4 X'{}'", hex::encode(value.as_bytes())),
+                 Driver::Postgres => format!("E'{}'", value.replace('\\', "\\\\").replace('\'', "''")),
+-                Driver::Sqlite => format!("'{}'", value.replace('\'', "''")),
++                Driver::Sqlite | Driver::Oracle => format!("'{}'", value.replace('\'', "''")),
+             }
+         }
+         Literal::Binary(value) => {
+             let hex = hex::encode(value);
+             match driver {
++                Driver::Oracle => format!("hextoraw('{hex}')"),
+                 Driver::Postgres => format!("E'\\\\x{hex}'::pg_catalog.bytea"),
+                 Driver::MySql | Driver::MariaDb | Driver::Sqlite => format!("X'{hex}'"),
+             }
+--- a/laravel-rust-database/src/db/migrations/database.rs
++++ b/laravel-rust-database/src/db/migrations/database.rs
+@@ -11,6 +11,7 @@
+ pub async fn drop_all(connection: &Connection) -> Result<()> {
+     match connection.driver() {
+         Driver::Postgres => drop_postgres(connection).await,
++        Driver::Oracle => drop_oracle(connection).await,
+         #[cfg(feature = "database-mysql")]
+         Driver::MySql | Driver::MariaDb => drop_mysql(connection).await,
+         #[cfg(feature = "database-sqlite")]
+@@ -21,6 +22,40 @@
+         )]
+         _ => unreachable!("a connection's driver is always an enabled one"),
+     }
++}
++
++async fn drop_oracle(connection: &Connection) -> Result<()> {
++    // Refuse Oracle-maintained accounts and sessions switched to another schema.
++    // Qualify every drop with the verified owner even if the pool changes sessions.
++    let owner = connection
++        .query(
++            "select username from sys.user_users where oracle_maintained = 'N' \
++                and username = sys_context('USERENV', 'CURRENT_SCHEMA')",
++        )
++        .use_write_connection()
++        .scalar::<String>()
++        .await?
++        .ok_or_else(|| crate::error::fail("migrate:fresh needs a dedicated Oracle login in its own schema"))?;
++    let owner = owner.replace('"', "\"\"");
++    let objects = connection
++        .query(
++            "select 'view' kind, view_name name from sys.user_views union all \
++                select 'table', table_name from sys.user_tables where nested = 'NO' \
++                and secondary = 'N' and dropped = 'NO' order by 1 desc",
++        )
++        .use_write_connection()
++        .select_as::<(String, String)>()
++        .await?;
++    for (kind, name) in objects {
++        let name = name.replace('"', "\"\"");
++        let sql = if kind == "view" {
++            format!("drop view \"{owner}\".\"{name}\"")
++        } else {
++            format!("drop table \"{owner}\".\"{name}\" cascade constraints purge")
++        };
++        connection.query(AssertSqlSafe(sql)).statement().await?;
++    }
++    Ok(())
+ }
+
+ async fn drop_postgres(connection: &Connection) -> Result<()> {
+@@ -147,6 +182,7 @@
+ async fn objects(connection: &Connection) -> Result<(Vec<String>, Vec<String>)> {
+     let sql = match connection.driver() {
+         Driver::Postgres => unreachable!("PostgreSQL drops through `drop_postgres`"),
++        Driver::Oracle => unreachable!("Oracle drops through `drop_oracle`"),
+         Driver::MySql | Driver::MariaDb => {
+             "SELECT CONCAT('`', REPLACE(table_name, '`', '``'), '`') AS name, table_type = 'VIEW' AS is_view \
+              FROM information_schema.tables WHERE table_schema = DATABASE() \
+--- a/laravel-rust-database/src/db/migrations/missing_database.rs
++++ b/laravel-rust-database/src/db/migrations/missing_database.rs
+@@ -56,6 +56,8 @@
+                 };
+                 (name, source)
+             }
++            #[cfg(feature = "database-oracle")]
++            DriverOptions::Oracle => return Ok(None),
+             #[cfg(feature = "database-sqlite")]
+             DriverOptions::Sqlite(_) => unreachable!("only PostgreSQL and MySQL report a missing database"),
+         };
+@@ -75,7 +77,7 @@
+             Driver::MySql | Driver::MariaDb => {
+                 format!("CREATE DATABASE IF NOT EXISTS `{}`", self.name.replace('`', "``"))
+             }
+-            Driver::Sqlite => unreachable!("only PostgreSQL and MySQL databases are created"),
++            Driver::Sqlite | Driver::Oracle => unreachable!("only PostgreSQL and MySQL databases are created"),
+         };
+         let server = manager.connect(self.server)?;
+         let created = server.query(AssertSqlSafe(sql)).statement().await.map(drop);
+--- a/laravel-rust-database/src/db/migrations/refresh.rs
++++ b/laravel-rust-database/src/db/migrations/refresh.rs
+@@ -19,7 +19,13 @@
+ //! [`ApplicationBuilder::refresh_database`]: crate::foundation::ApplicationBuilder::refresh_database
+
+ use std::collections::BTreeSet;
+-use std::fs::{File, OpenOptions, TryLockError};
++use std::fs::File;
++#[cfg(any(
++    feature = "database-sqlite",
++    feature = "database-postgres",
++    feature = "database-mysql"
++))]
++use std::fs::{OpenOptions, TryLockError};
+ use std::sync::{Arc, Mutex, PoisonError};
+
+ use super::database::drop_all;
+@@ -33,7 +39,13 @@
+ use crate::config::database::Source;
+ #[cfg(feature = "database-sqlite")]
+ use crate::config::database::SqliteOptions;
+-use crate::db::driver::{DatabaseError, DriverOptions};
++use crate::db::driver::DatabaseError;
++#[cfg(any(
++    feature = "database-sqlite",
++    feature = "database-postgres",
++    feature = "database-mysql"
++))]
++use crate::db::driver::DriverOptions;
+ use crate::db::pools::Mode;
+ use crate::db::seeders::{self, __Seeder};
+ use crate::db::{Connection, DatabaseManager, Entry};
+@@ -299,6 +311,22 @@
+     _lock: File,
+ }
+
++#[cfg(not(any(
++    feature = "database-sqlite",
++    feature = "database-postgres",
++    feature = "database-mysql"
++)))]
++impl Slot {
++    fn lease(_: &Entry, _: bool, _: Option<&str>) -> Result<Option<Self>> {
++        Err(crate::error::fail("refresh_database cannot clone an Oracle schema"))
++    }
++}
++
++#[cfg(any(
++    feature = "database-sqlite",
++    feature = "database-postgres",
++    feature = "database-mysql"
++))]
+ impl Slot {
+     /// Take the lowest-numbered slot no other test holds, which may be one that doesn't exist yet.
+     /// A crate's unit tests, and each `seed_once` seeder, have slots of their own, so tests built or
+@@ -336,6 +364,11 @@
+ }
+
+ /// The database a connection's slots are numbered copies of.
++#[cfg(any(
++    feature = "database-sqlite",
++    feature = "database-postgres",
++    feature = "database-mysql"
++))]
+ enum Database {
+     #[cfg(feature = "database-postgres")]
+     Postgres(PostgresOptions, String),
+@@ -345,6 +378,11 @@
+     Sqlite(SqliteOptions, std::path::PathBuf),
+ }
+
++#[cfg(any(
++    feature = "database-sqlite",
++    feature = "database-postgres",
++    feature = "database-mysql"
++))]
+ impl Database {
+     /// The connection's source, not its writer: a write endpoint, such as `DB_WRITE_URL`, doesn't
+     /// move tests to another server.
+@@ -358,6 +396,8 @@
+             ))
+         };
+         match DriverOptions::resolve(source, &entry.base_path, None)? {
++            #[cfg(feature = "database-oracle")]
++            DriverOptions::Oracle => Err(crate::error::fail("refresh_database cannot clone an Oracle schema")),
+             #[cfg(feature = "database-postgres")]
+             DriverOptions::Postgres(options) => {
+                 let name = options.database.clone().ok_or_else(unnamed)?;
+@@ -454,6 +494,11 @@
+ }
+
+ /// Whether the connection is to an in-memory SQLite database, which each pool has its own of.
++#[cfg(any(
++    feature = "database-sqlite",
++    feature = "database-postgres",
++    feature = "database-mysql"
++))]
+ fn is_in_memory(entry: &Entry) -> bool {
+     #[cfg(feature = "database-sqlite")]
+     if let Ok(DriverOptions::Sqlite(options)) = DriverOptions::resolve(&entry.config.source, &entry.base_path, None) {
+--- a/laravel-rust-database/src/db/migrations/schema_dump.rs
++++ b/laravel-rust-database/src/db/migrations/schema_dump.rs
+@@ -3,11 +3,26 @@
+
+ use std::borrow::Cow;
+ use std::collections::BTreeMap;
++#[cfg(any(
++    feature = "database-sqlite",
++    feature = "database-postgres",
++    feature = "database-mysql"
++))]
+ use std::ffi::OsString;
+ use std::fmt;
+ use std::path::{Path, PathBuf};
++#[cfg(any(
++    feature = "database-sqlite",
++    feature = "database-postgres",
++    feature = "database-mysql"
++))]
+ use std::process::Stdio;
+
++#[cfg(any(
++    feature = "database-sqlite",
++    feature = "database-postgres",
++    feature = "database-mysql"
++))]
+ use tokio::io::AsyncWriteExt as _;
+
+ use crate::Result;
+@@ -15,8 +30,19 @@
+ use crate::config::database::SslMode;
+ #[cfg(feature = "database-sqlite")]
+ use crate::db::AssertSqlSafe;
++use crate::db::Connection;
++#[cfg(any(
++    feature = "database-sqlite",
++    feature = "database-postgres",
++    feature = "database-mysql"
++))]
++use crate::db::Driver;
++#[cfg(any(
++    feature = "database-sqlite",
++    feature = "database-postgres",
++    feature = "database-mysql"
++))]
+ use crate::db::driver::DriverOptions;
+-use crate::db::{Connection, Driver};
+
+ /// The schema dumps compiled into the application, one per connection, built by
+ /// [`schema!`](crate::db::schema!).
+@@ -132,6 +158,11 @@
+ ///
+ /// Returns an error when the database's client isn't installed or fails, or the file can't be
+ /// written.
++#[cfg(any(
++    feature = "database-sqlite",
++    feature = "database-postgres",
++    feature = "database-mysql"
++))]
+ pub async fn dump(connection: &Connection, path: &Path, migration_data: bool) -> Result<()> {
+     let migration_data = migration_data && connection.schema().has_table("migrations").await?;
+     let dumped = match connection.driver() {
+@@ -186,6 +217,7 @@
+         }
+         #[cfg(feature = "database-sqlite")]
+         Driver::Sqlite => dump_sqlite(connection, migration_data).await?,
++        Driver::Oracle => return Err(crate::error::fail("Laravel schema dumps are not supported for Oracle")),
+         #[cfg_attr(
+             all(
+                 feature = "database-postgres",
+@@ -255,6 +287,11 @@
+ ///
+ /// Returns an error when the database's client isn't installed or fails, or a statement in the
+ /// dump fails.
++#[cfg(any(
++    feature = "database-sqlite",
++    feature = "database-postgres",
++    feature = "database-mysql"
++))]
+ pub async fn load(connection: &Connection, dump: &SchemaFile) -> Result<()> {
+     match connection.driver() {
+         #[cfg(feature = "database-postgres")]
+@@ -289,6 +326,7 @@
+                 client.run("sqlite3", &[], Some(dump.contents())).await?;
+             }
+         }
++        Driver::Oracle => return Err(crate::error::fail("Laravel schema dumps are not supported for Oracle")),
+         #[cfg_attr(
+             all(
+                 feature = "database-postgres",
+@@ -315,6 +353,11 @@
+
+ /// How to run the database's command-line clients against the connection's writer: the
+ /// arguments that connect, which come before a command's own, and the environment.
++#[cfg(any(
++    feature = "database-sqlite",
++    feature = "database-postgres",
++    feature = "database-mysql"
++))]
+ struct Client {
+     /// Arguments before the command's own, such as `--host=127.0.0.1`.
+     connect: Vec<OsString>,
+@@ -331,6 +374,11 @@
+     in_memory: bool,
+ }
+
++#[cfg(any(
++    feature = "database-sqlite",
++    feature = "database-postgres",
++    feature = "database-mysql"
++))]
+ impl Client {
+     fn new(connect: Vec<OsString>, env: Vec<(&'static str, OsString)>) -> Self {
+         Self {
+@@ -353,7 +401,7 @@
+     fn postgres(connection: &Connection) -> Result<Self> {
+         let options = match DriverOptions::resolve(&connection.writer_source(), Path::new(""), None)? {
+             DriverOptions::Postgres(options) => options,
+-            #[cfg(any(feature = "database-mysql", feature = "database-sqlite"))]
++            #[cfg(any(feature = "database-mysql", feature = "database-sqlite", feature = "database-oracle"))]
+             _ => return Err(crate::error::fail("database connection doesn't use PostgreSQL")),
+         };
+         let host = match &options.socket {
+@@ -390,7 +438,11 @@
+     fn mysql(connection: &Connection) -> Result<Self> {
+         let options = match DriverOptions::resolve(&connection.writer_source(), Path::new(""), None)? {
+             DriverOptions::MySql { options, .. } => options,
+-            #[cfg(any(feature = "database-postgres", feature = "database-sqlite"))]
++            #[cfg(any(
++                feature = "database-postgres",
++                feature = "database-sqlite",
++                feature = "database-oracle"
++            ))]
+             _ => return Err(crate::error::fail("database connection doesn't use MySQL")),
+         };
+         let database = options
+@@ -428,7 +480,11 @@
+     fn sqlite(connection: &Connection) -> Result<Self> {
+         let options = match DriverOptions::resolve(&connection.writer_source(), &connection.base_path(), None)? {
+             DriverOptions::Sqlite(options) => options,
+-            #[cfg(any(feature = "database-postgres", feature = "database-mysql"))]
++            #[cfg(any(
++                feature = "database-postgres",
++                feature = "database-mysql",
++                feature = "database-oracle"
++            ))]
+             _ => return Err(crate::error::fail("database connection doesn't use SQLite")),
+         };
+         let mut client = Self::new(vec![options.filename.as_os_str().into()], Vec::new());
+@@ -541,17 +597,32 @@
+     }
+ }
+
++#[cfg(any(
++    feature = "database-sqlite",
++    feature = "database-postgres",
++    feature = "database-mysql"
++))]
+ enum Failure {
+     /// The client ran and failed, with what it wrote to standard error.
+     Rejected(String),
+     Error(crate::Error),
+ }
+
++#[cfg(any(
++    feature = "database-sqlite",
++    feature = "database-postgres",
++    feature = "database-mysql"
++))]
+ fn failed(program: &str, stderr: &str) -> crate::Error {
+     crate::error::fail(format!("`{program}` failed: {stderr}"))
+ }
+
+ /// The client a program belongs to, and a package that installs it.
++#[cfg(any(
++    feature = "database-sqlite",
++    feature = "database-postgres",
++    feature = "database-mysql"
++))]
+ fn package(program: &str) -> (&'static str, &'static str) {
+     match program {
+         "pg_dump" | "psql" | "pg_restore" => ("PostgreSQL's client", "postgresql-client"),
+@@ -559,3 +630,21 @@
+         _ => ("SQLite's command-line shell", "sqlite3"),
+     }
+ }
++
++#[cfg(not(any(
++    feature = "database-sqlite",
++    feature = "database-postgres",
++    feature = "database-mysql"
++)))]
++pub async fn dump(_: &Connection, _: &Path, _: bool) -> Result<()> {
++    Err(crate::error::fail("Laravel schema dumps are not supported for Oracle"))
++}
++
++#[cfg(not(any(
++    feature = "database-sqlite",
++    feature = "database-postgres",
++    feature = "database-mysql"
++)))]
++pub async fn load(_: &Connection, _: &SchemaFile) -> Result<()> {
++    Err(crate::error::fail("Laravel schema dumps are not supported for Oracle"))
++}
+--- a/laravel-rust-database/src/db/query.rs
++++ b/laravel-rust-database/src/db/query.rs
+@@ -370,6 +370,9 @@
+
+         if let QueryState::Ready(ready) = &self.0 {
+             match ready.source.entry().driver {
++                Driver::Oracle => {
++                    write!(sql, ":{}", ready.bindings.len() + 1).expect("writing to a String cannot fail");
++                }
+                 Driver::Postgres => {
+                     write!(sql, "${}", ready.bindings.len() + 1).expect("writing to a String cannot fail");
+                 }
+@@ -982,7 +985,8 @@
+                 }
+             }
+             Value::UnsignedInteger(Some(v))
+-                if !matches!(driver, Driver::MySql | Driver::MariaDb) && i64::try_from(*v).is_err() =>
++                if !matches!(driver, Driver::MySql | Driver::MariaDb | Driver::Oracle)
++                    && i64::try_from(*v).is_err() =>
+             {
+                 return Err(DatabaseError::Encode(format!(
+                     "unsigned integer {v} exceeds i64::MAX for {driver}"
+@@ -1179,6 +1183,7 @@
+         Driver::Postgres => "postgresql",
+         Driver::MariaDb => "mariadb",
+         Driver::MySql => "mysql",
++        Driver::Oracle => "oracle",
+         Driver::Sqlite => "sqlite",
+     };
+     let span = tracing::debug_span!(
+--- a/laravel-rust-database/src/db/row.rs
++++ b/laravel-rust-database/src/db/row.rs
+@@ -135,6 +135,8 @@
+             DriverRow::MySql($inner) => $body,
+             #[cfg(feature = "database-sqlite")]
+             DriverRow::Sqlite($inner) => $body,
++            #[cfg(feature = "database-oracle")]
++            DriverRow::Oracle($inner) => $body,
+         }
+     };
+ }
+@@ -276,6 +278,8 @@
+         match &row.0 {
+             #[cfg(feature = "database-mysql")]
+             DriverRow::MySql(row) => row.decode_u64(index),
++            #[cfg(feature = "database-oracle")]
++            DriverRow::Oracle(row) => row.decode_u64(index),
+             #[cfg(any(feature = "database-postgres", feature = "database-sqlite"))]
+             _ => Ok(Self::try_from(i64::decode(row, index)?)?),
+         }
+@@ -328,6 +332,8 @@
+             DriverRow::MySql(row) => Ok(row.decode_vector(index)?.into()),
+             #[cfg(feature = "database-sqlite")]
+             DriverRow::Sqlite(_) => Err(crate::error::fail("SQLite has no vector columns")),
++            #[cfg(feature = "database-oracle")]
++            DriverRow::Oracle(_) => Err(crate::error::fail("Oracle vector decoding is not supported")),
+         }
+     }
+ }
+--- a/laravel-rust-database/src/db/schema/compile.rs
++++ b/laravel-rust-database/src/db/schema/compile.rs
+@@ -10,7 +10,7 @@
+ use super::blueprint::{
+     Blueprint, ColumnDefinition, ColumnValue, Command, Deferral, ForeignKeyDefinition, IndexDefinition,
+ };
+-use super::blueprint::{IndexKind, IntegerSize, Lock, Position, TextSize, Type, index_name};
++use super::blueprint::{IndexKind, IntegerSize, Lock, Position, ReferentialAction, TextSize, Type, index_name};
+ use super::sqlite::{Rebuild, Task};
+ use crate::Result;
+ use crate::db::builder::{Fragment, Parameters, render, search_language, sql_name};
+@@ -31,10 +31,31 @@
+         driver,
+         steps: Vec::new(),
+     };
++    if driver == Driver::Oracle
++        && let Operation::Create(table) | Operation::Alter(table) = operation
++    {
++        use ReferentialAction::{NoAction, Restrict, SetDefault};
++        for foreign in foreign_keys(table) {
++            if foreign.on_update.is_some_and(|a| !matches!(a, NoAction | Restrict)) {
++                return Err(crate::error::fail(
++                    "Oracle does not support ON UPDATE actions on foreign keys",
++                ));
++            }
++            if foreign.on_delete == Some(SetDefault) {
++                return Err(crate::error::fail("Oracle does not support ON DELETE SET DEFAULT"));
++            }
++        }
++    }
+     match operation {
+         Operation::Create(blueprint) => ddl.create(blueprint)?,
+         Operation::Alter(blueprint) => ddl.alter(blueprint)?,
+         Operation::Drop { table, if_exists } => {
++            if driver == Driver::Oracle && *if_exists {
++                let table = ddl.table(table).replace('\'', "''");
++                return Ok(vec![Step::Sql(format!(
++                    "begin execute immediate 'drop table {table}'; exception when others then if sqlcode != -942 then raise; end if; end;"
++                ))]);
++            }
+             let sql = format!(
+                 "drop table {}{}",
+                 if *if_exists { "if exists " } else { "" },
+@@ -45,7 +66,7 @@
+         Operation::Rename { from, to } => {
+             let sql = match driver {
+                 Driver::MySql | Driver::MariaDb => format!("rename table {} to {}", ddl.table(from), ddl.table(to)),
+-                Driver::Postgres | Driver::Sqlite => {
++                Driver::Postgres | Driver::Oracle | Driver::Sqlite => {
+                     format!("alter table {} rename to {}", ddl.table(from), ddl.quote(&to.name))
+                 }
+             };
+@@ -62,7 +83,7 @@
+         }
+         Operation::VectorExtension => match driver {
+             Driver::Postgres => ddl.sql("create extension if not exists vector".into()),
+-            Driver::MySql | Driver::MariaDb | Driver::Sqlite => {
++            Driver::MySql | Driver::MariaDb | Driver::Sqlite | Driver::Oracle => {
+                 return Err(crate::error::fail("the vector extension is a PostgreSQL extension"));
+             }
+         },
+@@ -115,10 +136,17 @@
+         let options = &blueprint.options;
+         let mut sql = format!(
+             "create {}table {} ({})",
+-            if options.temporary { "temporary " } else { "" },
++            match (options.temporary, self.driver) {
++                (false, _) => "",
++                (true, Driver::Oracle) => "global temporary ",
++                (true, _) => "temporary ",
++            },
+             self.table(&blueprint.table),
+             definitions.join(", ")
+         );
++        if self.driver == Driver::Oracle && options.temporary {
++            sql.push_str(" on commit preserve rows");
++        }
+         if self.is_mysql() {
+             if let Some(charset) = &options.charset {
+                 let _ = write!(sql, " default character set {}", sql_name(charset)?);
+@@ -144,7 +172,7 @@
+             }
+         }
+         // MySQL and MariaDB write the comment into `create table`...
+-        if self.driver == Driver::Postgres
++        if matches!(self.driver, Driver::Postgres | Driver::Oracle)
+             && let Some(comment) = &options.comment
+         {
+             self.table_comment(blueprint, comment)?;
+@@ -168,7 +196,11 @@
+             if column.change {
+                 self.change_column(blueprint, column)?;
+             } else {
+-                let keyword = if self.is_mysql() { "add" } else { "add column" };
++                let keyword = if self.is_mysql() || self.driver == Driver::Oracle {
++                    "add"
++                } else {
++                    "add column"
++                };
+                 let mut sql = format!(
+                     "alter table {} {keyword} {}",
+                     self.table(&blueprint.table),
+@@ -202,13 +234,14 @@
+                     Driver::MySql | Driver::MariaDb => {
+                         self.sql(format!("alter table {table} auto_increment = {value}"))
+                     }
+-                    Driver::Sqlite => {}
++                    Driver::Sqlite | Driver::Oracle => {}
+                 }
+             }
+             // A changed column's definition replaces the old one whole, including its comment...
+-            if self.driver == Driver::Postgres && (column.comment.is_some() || column.change) {
++            if matches!(self.driver, Driver::Postgres | Driver::Oracle) && (column.comment.is_some() || column.change) {
+                 let comment = match &column.comment {
+                     Some(comment) => self.text(comment)?,
++                    None if self.driver == Driver::Oracle => "''".into(),
+                     None => "null".into(),
+                 };
+                 let sql = format!(
+@@ -234,6 +267,7 @@
+                 self.sql(sql);
+             }
+             Command::DropColumns(drop) => match self.driver {
++                Driver::Oracle => self.sql(format!("alter table {table} drop ({})", self.columns(&drop.columns))),
+                 Driver::Postgres | Driver::MySql | Driver::MariaDb => {
+                     let keyword = if self.is_mysql() { "drop" } else { "drop column" };
+                     let drops: Vec<String> = drop
+@@ -263,18 +297,20 @@
+                     let name = self.quote(&format!("{}_pkey", blueprint.table.name));
+                     self.sql(format!("alter table {table} drop constraint {name}"));
+                 }
+-                Driver::MySql | Driver::MariaDb => self.sql(format!("alter table {table} drop primary key")),
++                Driver::MySql | Driver::MariaDb | Driver::Oracle => {
++                    self.sql(format!("alter table {table} drop primary key"))
++                }
+                 Driver::Sqlite => unreachable!("SQLite rebuilds the table to drop its primary key"),
+             },
+             Command::DropIndex { kind, name } => {
+                 let sql = match (self.driver, kind) {
+-                    (Driver::Postgres, IndexKind::Unique) => {
++                    (Driver::Postgres | Driver::Oracle, IndexKind::Unique) => {
+                         format!("alter table {table} drop constraint {}", self.quote(name))
+                     }
+                     (Driver::MySql | Driver::MariaDb, _) => {
+                         format!("alter table {table} drop index {}", self.quote(name))
+                     }
+-                    (Driver::Postgres | Driver::Sqlite, _) => {
++                    (Driver::Postgres | Driver::Oracle | Driver::Sqlite, _) => {
+                         format!("drop index {}", self.index_in_schema(&blueprint.table, name))
+                     }
+                 };
+@@ -282,7 +318,9 @@
+             }
+             Command::DropForeign(name) => {
+                 let sql = match self.driver {
+-                    Driver::Postgres => format!("alter table {table} drop constraint {}", self.quote(name)),
++                    Driver::Postgres | Driver::Oracle => {
++                        format!("alter table {table} drop constraint {}", self.quote(name))
++                    }
+                     Driver::MySql | Driver::MariaDb => {
+                         format!("alter table {table} drop foreign key {}", self.quote(name))
+                     }
+@@ -293,7 +331,7 @@
+             Command::DropCheck(name) => {
+                 let sql = match self.driver {
+                     Driver::MySql => format!("alter table {table} drop check {}", self.quote(name)),
+-                    Driver::Postgres | Driver::MariaDb => {
++                    Driver::Postgres | Driver::Oracle | Driver::MariaDb => {
+                         format!("alter table {table} drop constraint {}", self.quote(name))
+                     }
+                     Driver::Sqlite => unreachable!("SQLite rebuilds the table to drop a check"),
+@@ -301,7 +339,7 @@
+                 self.sql(sql);
+             }
+             Command::RenameIndex { from, to } => match self.driver {
+-                Driver::Postgres => {
++                Driver::Postgres | Driver::Oracle => {
+                     let sql = format!(
+                         "alter index {} rename to {}",
+                         self.index_in_schema(&blueprint.table, from),
+@@ -375,7 +413,7 @@
+     fn change_column(&mut self, blueprint: &Blueprint, column: &ColumnDefinition) -> Result<()> {
+         let table = self.table(&blueprint.table);
+         match self.driver {
+-            Driver::MySql | Driver::MariaDb => {
++            Driver::MySql | Driver::MariaDb | Driver::Oracle => {
+                 let mut sql = format!("alter table {table} modify {}", self.column(column)?);
+                 self.push_algorithm(&mut sql, column.instant, column.lock);
+                 self.sql(sql);
+@@ -448,7 +486,7 @@
+
+     fn add_primary(&mut self, blueprint: &Blueprint, columns: &[String]) {
+         match self.driver {
+-            Driver::Postgres | Driver::MySql | Driver::MariaDb => {
++            Driver::Postgres | Driver::MySql | Driver::MariaDb | Driver::Oracle => {
+                 let sql = format!(
+                     "alter table {} add primary key ({})",
+                     self.table(&blueprint.table),
+@@ -503,13 +541,20 @@
+         };
+         let mut sql = match (self.driver, index.kind) {
+             (_, IndexKind::Primary) => unreachable!("primary keys aren't indexes here"),
++            (Driver::Oracle, IndexKind::Index) => {
++                let online = if index.online { " online" } else { "" };
++                format!("create index {quoted} on {table} ({columns}){online}")
++            }
++            (Driver::Oracle, IndexKind::FullText | IndexKind::Spatial | IndexKind::Vector) => {
++                return Err(crate::error::fail("use Oracle DDL for specialized indexes"));
++            }
+             (Driver::Postgres, IndexKind::Unique) if index.online => {
+                 self.sql(format!(
+                     "create unique index concurrently {quoted} on {table} ({columns})"
+                 ));
+                 format!("alter table {table} add constraint {quoted} unique using index {quoted}")
+             }
+-            (Driver::Postgres, IndexKind::Unique) => {
++            (Driver::Postgres | Driver::Oracle, IndexKind::Unique) => {
+                 format!("alter table {table} add constraint {quoted} unique ({columns})")
+             }
+             (Driver::Postgres, IndexKind::Index) => {
+@@ -590,10 +635,15 @@
+             self.table(&foreign.table),
+             self.columns(&foreign.references)
+         );
+-        if let Some(action) = foreign.on_delete {
++        if let Some(action) = foreign.on_delete
++            && (self.driver != Driver::Oracle
++                || matches!(action, ReferentialAction::Cascade | ReferentialAction::SetNull))
++        {
+             let _ = write!(sql, " on delete {}", action.sql());
+         }
+-        if let Some(action) = foreign.on_update {
++        if let Some(action) = foreign.on_update
++            && self.driver != Driver::Oracle
++        {
+             let _ = write!(sql, " on update {}", action.sql());
+         }
+         match (self.driver, foreign.deferral) {
+@@ -616,7 +666,7 @@
+     fn table_comment(&mut self, blueprint: &Blueprint, comment: &str) -> Result<()> {
+         let table = self.table(&blueprint.table);
+         match self.driver {
+-            Driver::Postgres => {
++            Driver::Postgres | Driver::Oracle => {
+                 let sql = format!("comment on table {table} is {}", self.text(comment)?);
+                 self.sql(sql);
+             }
+@@ -652,6 +702,28 @@
+         let mut sql = format!("{} {}", self.quote(&column.name), self.column_type(column)?);
+
+         match self.driver {
++            Driver::Oracle => {
++                if matches!(column.value, Some(ColumnValue::Stored(_))) || column.on_update_current {
++                    return Err(crate::error::fail(
++                        "use an Oracle trigger for a stored or automatically updated column",
++                    ));
++                }
++                if column.invisible {
++                    sql.push_str(" invisible");
++                }
++                if auto_increment {
++                    sql.push_str(" generated by default on null as identity");
++                    if let Some(start) = column.starting_value {
++                        let _ = write!(sql, " (start with {start})");
++                    }
++                    sql.push_str(" primary key");
++                } else {
++                    self.push_value(&mut sql, column)?;
++                    if !generated && !column.nullable {
++                        sql.push_str(" not null");
++                    }
++                }
++            }
+             Driver::Postgres => {
+                 if let Some(collation) = &column.collation {
+                     let _ = write!(sql, " collate {}", self.quote(collation));
+@@ -774,6 +846,40 @@
+             ))
+         };
+         let sql = match self.driver {
++            Driver::Oracle => match &column.kind {
++                Type::Char(length) => format!("char({length} char)"),
++                Type::String(length) => format!("varchar2({length} char)"),
++                Type::Text(_) | Type::Json | Type::Jsonb => "clob".into(),
++                Type::Integer { size, unsigned, .. } => match size {
++                    IntegerSize::Tiny => "number(3)",
++                    IntegerSize::Small => "number(5)",
++                    IntegerSize::Medium => "number(8)",
++                    IntegerSize::Integer => "number(10)",
++                    IntegerSize::Big if *unsigned => "number(20)",
++                    IntegerSize::Big => "number(19)",
++                }
++                .into(),
++                Type::Float(_) => "binary_float".into(),
++                Type::Double => "binary_double".into(),
++                Type::Decimal { total, places } => format!("number({total},{places})"),
++                Type::Boolean => "number(1)".into(),
++                Type::Enum(values) => format!(
++                    "varchar2(255 char) check ({} in ({}))",
++                    self.quote(&column.name),
++                    self.list(values)?
++                ),
++                Type::Date => "date".into(),
++                Type::DateTime { precision } | Type::Timestamp { precision } | Type::Time { precision, .. } => {
++                    format!("timestamp({precision})")
++                }
++                Type::Year => "number(4)".into(),
++                Type::Binary { .. } => "blob".into(),
++                Type::Uuid => "varchar2(36)".into(),
++                Type::Ulid => "varchar2(26)".into(),
++                Type::IpAddress => "varchar2(45)".into(),
++                Type::MacAddress => "varchar2(17)".into(),
++                Type::Set(_) | Type::Geometry | Type::Geography | Type::Vector(_) => return Err(unsupported("Oracle")),
++            },
+             Driver::Postgres => match &column.kind {
+                 Type::Char(length) => format!("char({length})"),
+                 Type::String(length) => format!("varchar({length})"),
+@@ -925,7 +1031,9 @@
+                     "MySQL and MariaDB comments and enumeration values can't contain `\\` or NUL, as in `{text}`"
+                 ))
+             }),
+-            Driver::Postgres | Driver::Sqlite => Ok(escape(self.driver, Literal::from(text))?.as_str().to_owned()),
++            Driver::Postgres | Driver::Oracle | Driver::Sqlite => {
++                Ok(escape(self.driver, Literal::from(text))?.as_str().to_owned())
++            }
+         }
+     }
+
+--- a/laravel-rust-database/src/db/schema/inspect.rs
++++ b/laravel-rust-database/src/db/schema/inspect.rs
+@@ -147,6 +147,9 @@
+         Box::pin(async move {
+             let driver = on.driver();
+             let query = match driver {
++                Driver::Oracle => on
++                    .query("select count(*) from all_tables where owner = coalesce(upper(:1), sys_context('USERENV', 'CURRENT_SCHEMA')) and table_name = upper(:2)".into())
++                    .bind(table.schema.clone()).bind(table.name.clone()),
+                 Driver::Postgres => on
+                     .query("select count(*) from pg_class where oid = to_regclass($1) and relkind in ('r', 'p')".into())
+                     .bind(table.quoted(driver)),
+@@ -305,6 +308,19 @@
+         Box::pin(async move {
+             let driver = on.driver();
+             let query = match driver {
++                Driver::Oracle => on
++                    .query(
++                        "select lower(f.constraint_name) as name, listagg(lower(c.column_name), ',') within group (order by c.position) as \"COLUMNS\", \
++                         lower(r.owner) as foreign_schema, lower(r.table_name) as foreign_table, \
++                         listagg(lower(rc.column_name), ',') within group (order by rc.position) as foreign_columns, \
++                         'NO ACTION' as on_update, f.delete_rule as on_delete from all_constraints f \
++                         join all_cons_columns c on c.owner=f.owner and c.constraint_name=f.constraint_name \
++                         join all_constraints r on r.owner=f.r_owner and r.constraint_name=f.r_constraint_name \
++                         join all_cons_columns rc on rc.owner=r.owner and rc.constraint_name=r.constraint_name and rc.position=c.position \
++                         where f.owner=coalesce(upper(:1),sys_context('USERENV','CURRENT_SCHEMA')) and f.table_name=upper(:2) and f.constraint_type='R' \
++                         group by f.constraint_name, r.owner, r.table_name, f.delete_rule order by f.constraint_name".into(),
++                    )
++                    .bind(table.schema.clone()).bind(table.name.clone()),
+                 Driver::Postgres => on
+                     .query(
+                         "select c.conname as name, string_agg(la.attname, ',' order by k.ord) as columns, \
+@@ -434,6 +450,10 @@
+         let mut on = self.on;
+         Box::pin(async move {
+             let sql = match on.driver() {
++                Driver::Oracle => {
++                    "select lower(table_name) as name, lower(owner) as \"SCHEMA\" from all_tables \
++                     where owner = sys_context('USERENV', 'CURRENT_SCHEMA') and nested = 'NO' and secondary = 'N' order by table_name"
++                }
+                 Driver::Postgres => {
+                     "select c.relname as name, n.nspname as schema from pg_class c \
+                      join pg_namespace n on n.oid = c.relnamespace \
+@@ -487,6 +507,17 @@
+         Box::pin(async move {
+             let driver = on.driver();
+             let query = match driver {
++                Driver::Oracle => on
++                    .query(
++                        "select lower(c.column_name) as name, lower(c.data_type) as type_name, \
++                         decode(c.nullable,'Y',1,0) as nullable, c.data_default as default_value, \
++                         decode(c.identity_column,'YES',1,0) as auto_increment, m.comments as \"COMMENT\" \
++                         from all_tab_columns c left join all_col_comments m on m.owner=c.owner \
++                         and m.table_name=c.table_name and m.column_name=c.column_name \
++                         where c.owner=coalesce(upper(:1),sys_context('USERENV','CURRENT_SCHEMA')) \
++                         and c.table_name=upper(:2) order by c.column_id".into(),
++                    )
++                    .bind(table.schema.clone()).bind(table.name.clone()),
+                 Driver::Postgres => on
+                     .query(
+                         "select a.attname as name, format_type(a.atttypid, a.atttypmod) as type_name, \
+@@ -568,6 +599,16 @@
+     location: &'static Location<'static>,
+ ) -> Result<Vec<Index>> {
+     let query = match driver {
++        Driver::Oracle => on
++            .query(
++                "select lower(i.index_name) as name, listagg(lower(c.column_name), ',') within group (order by c.column_position) as \"COLUMNS\", \
++                 decode(i.uniqueness, 'UNIQUE', 1, 0) as is_unique, max(decode(k.constraint_type,'P',1,0)) as is_primary \
++                 from all_indexes i join all_ind_columns c on c.index_owner=i.owner and c.index_name=i.index_name \
++                 left join all_constraints k on k.index_owner=i.owner and k.index_name=i.index_name and k.constraint_type='P' \
++                 where i.table_owner=coalesce(upper(:1), sys_context('USERENV','CURRENT_SCHEMA')) and i.table_name=upper(:2) \
++                 group by i.index_name, i.uniqueness order by i.index_name".into(),
++            )
++            .bind(table.schema.clone()).bind(table.name.clone()),
+         Driver::Postgres => on
+             .query(
+                 "select ic.relname as name, (select string_agg(a.attname, ',' order by k.position) \
+@@ -650,6 +691,9 @@
+ /// database, or the SQLite `main` database.
+ async fn views(on: &mut On<'_>, schema: Option<&str>, location: &'static Location<'static>) -> Result<Vec<View>> {
+     let query = match on.driver() {
++        Driver::Oracle => on
++            .query("select lower(view_name) as name, lower(owner) as \"SCHEMA\", text as definition from all_views where owner=coalesce(upper(:1),sys_context('USERENV','CURRENT_SCHEMA')) order by view_name".into())
++            .bind(schema.map(str::to_owned)),
+         Driver::Postgres => on
+             .query(
+                 "select viewname as name, schemaname as schema, definition from pg_views \
+--- a/laravel-rust-database/src/db/schema.rs
++++ b/laravel-rust-database/src/db/schema.rs
+@@ -251,6 +251,15 @@
+         };
+         let joined = connection.joined(None)?.is_some();
+         match connection.driver() {
++            Driver::Oracle if !joined => {
++                let mut tx = connection.begin().await?;
++                tx.query("set constraints all deferred").statement().await?;
++                finish(tx, Verify::Nothing, callback).await
++            }
++            Driver::Oracle => {
++                let checks = ("SET CONSTRAINTS ALL DEFERRED", "SET CONSTRAINTS ALL IMMEDIATE");
++                in_transaction(connection, checks, Verify::Nothing, callback).await
++            }
+             #[cfg(feature = "database-postgres")]
+             Driver::Postgres if !joined => {
+                 let mut tx = connection.begin().await?;
+--- a/laravel-rust-database/src/db/transaction.rs
++++ b/laravel-rust-database/src/db/transaction.rs
+@@ -897,7 +897,7 @@
+     let sql = match driver {
+         Driver::Sqlite => "PRAGMA foreign_keys",
+         Driver::MySql | Driver::MariaDb => "SELECT CAST(@@foreign_key_checks AS SIGNED)",
+-        Driver::Postgres => return Ok(false),
++        Driver::Postgres | Driver::Oracle => return Ok(false),
+     };
+     let row = conn
+         .query_one(sql, &[], 6, false, false)
+@@ -914,7 +914,7 @@
+         (Driver::Sqlite, false) => "PRAGMA foreign_keys = OFF",
+         (Driver::MySql | Driver::MariaDb, true) => "SET foreign_key_checks = 1",
+         (Driver::MySql | Driver::MariaDb, false) => "SET foreign_key_checks = 0",
+-        (Driver::Postgres, _) => return Ok(()),
++        (Driver::Postgres | Driver::Oracle, _) => return Ok(()),
+     };
+     conn.execute_simple(sql).await?;
+     Ok(())
+--- a/laravel-rust-database/src/db.rs
++++ b/laravel-rust-database/src/db.rs
+@@ -101,6 +101,8 @@
+     MySql,
+     /// MariaDB.
+     MariaDb,
++    /// Oracle Database.
++    Oracle,
+     /// SQLite.
+     Sqlite,
+ }
+@@ -111,6 +113,7 @@
+             Self::Postgres => "PostgreSQL",
+             Self::MySql => "MySQL",
+             Self::MariaDb => "MariaDB",
++            Self::Oracle => "Oracle",
+             Self::Sqlite => "SQLite",
+         }
+     }
+@@ -118,7 +121,7 @@
+     /// Whether an insert can return the row it inserted, with `returning`. MariaDB can from 10.5,
+     /// and the bundled SQLite from 3.35.
+     pub(crate) const fn returns_inserted_rows(self) -> bool {
+-        !matches!(self, Self::MySql)
++        !matches!(self, Self::MySql | Self::Oracle)
+     }
+ }
+
+@@ -172,6 +175,11 @@
+         Arc::clone(&self.pools.lock().unwrap_or_else(PoisonError::into_inner))
+     }
+
++    #[cfg(any(
++        feature = "database-sqlite",
++        feature = "database-postgres",
++        feature = "database-mysql"
++    ))]
+     /// Where writes go: a test's own database, the writer's first URL, or the connection's source.
+     fn writer_source(&self) -> crate::config::database::Source {
+         use crate::config::database::{Host, Source};
+--- a/laravel-rust-queue/src/queue/database.rs
++++ b/laravel-rust-queue/src/queue/database.rs
+@@ -152,6 +152,8 @@
+         let now = system_timestamp();
+         match connection.driver() {
+             DatabaseDriver::Postgres | DatabaseDriver::Sqlite => self.reserve_returning(queue, now).await,
+-            DatabaseDriver::MySql | DatabaseDriver::MariaDb => self.reserve_locked(connection, queue, now).await,
++            DatabaseDriver::MySql | DatabaseDriver::MariaDb | DatabaseDriver::Oracle => {
++                self.reserve_locked(connection, queue, now).await
++            }
+         }
+     }

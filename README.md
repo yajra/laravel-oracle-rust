@@ -2,9 +2,24 @@
 
 `laravel-oracle-rust` is a native Rust port of [Laravel OCI8 13.14.1](https://github.com/yajra/laravel-oci8/tree/f9fc97af7110faa20cee942ae3da9823b3a7ac15). It provides Oracle connections, queries, schema changes, stored routines, model persistence, authentication and validation. Applications import the library as `laravel_oracle`.
 
-Laravel for Rust 0.3 has a [fixed set of database drivers](https://github.com/laravel/rust-framework/blob/e67594d1f2f941b69cd873c1f20aee96cce907c7/crates/database/src/db.rs#L97-L106). Register the Oracle [service provider](https://github.com/laravel/rust-framework/blob/v0.3.0/docs/packages.md) and inject `Oracle`. Setting `DB_CONNECTION=oracle` cannot switch Laravel's built-in `laravel::db`, models, database-backed cache, queue or migration commands to Oracle. Those facilities continue to use their own supported driver.
+## Use Oracle as Laravel's default connection
 
-## Run the example
+Set `DB_CONNECTION=oracle` with the [local Laravel 0.3.0 patch](framework/README.md). It adds a `database-oracle` feature so `laravel::db`, models, migrations, database cache, sessions and queues can use Oracle directly. Laravel owns the connection pool. Register `OracleServiceProvider` once, then use the ordinary Laravel APIs.
+
+```rust
+let rows: Vec<String> = laravel::db::table("dual").pluck("dummy").await?;
+```
+
+To try the [patched application](framework/example/src/main.rs) from this checkout, install Oracle Client or Instant Client, configure the [Oracle settings](.env.example) in `.env` and leave `DATABASE_URL` unset. The route at `/api/oracle` returns `["X"]` and needs only `CREATE SESSION`.
+
+```sh
+python3 framework/install.py
+DB_CONNECTION=oracle CARGO_TARGET_DIR="$PWD/target" cargo run --manifest-path framework/example/Cargo.toml -- serve --host 127.0.0.1 --port 8099
+```
+
+Laravel 0.3.0 ships a [fixed set of drivers](https://github.com/laravel/rust-framework/blob/v0.3.0/crates/database/src/db.rs#L97-L106). Applications using the stock framework can still inject `Oracle` alongside their existing default database. The remaining examples use this independent service.
+
+## Run the injected service example
 
 Use Rust 1.99 or newer and install Oracle Client or Instant Client for your machine's architecture. Both examples query Oracle's `DUAL` table. A login with `CREATE SESSION` is sufficient on Oracle Free. Leave `DB_PREFIX` and `DB_SCHEMA_PREFIX` empty.
 
@@ -25,7 +40,7 @@ In another terminal, run `curl http://127.0.0.1:8099/api/oracle` and expect `[{"
 
 The standalone OCI example reads process variables only. With the same connection settings exported in your shell, run `cargo run --locked --no-default-features --features oci --example connect` and expect `[(42, "HELLO")]`.
 
-## Use in another application
+## Inject Oracle in another application
 
 For the published crate, run `cargo add laravel-oracle-rust` and import `laravel_oracle`.
 

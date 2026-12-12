@@ -4,6 +4,11 @@ use laravel::{
     container::Registrar,
     foundation::ServiceProvider,
 };
+use std::sync::Arc;
+
+// The opt-in Laravel 0.3 driver resolves this type from the application's container.
+// A factory avoids a dependency cycle and gives Laravel ownership of each pooled session.
+type OracleConnector = dyn Fn() -> laravel::Result<oracle::Connection> + Send + Sync;
 
 /// Installs Oracle settings and the lazy Oracle service. No session is opened at boot.
 pub struct OracleServiceProvider;
@@ -34,6 +39,21 @@ impl ServiceProvider for OracleServiceProvider {
                 .map(|invalid| invalid.0.clone())
                 .unwrap_or_else(|| Error::Config("missing Oracle configuration".into()));
             Err(error.into())
+        });
+        app.singleton_as::<OracleConnector, _, _>(async |app| {
+            let service = app.resolve::<Oracle>().await?;
+            let connect: Arc<OracleConnector> = Arc::new(move || {
+                let config = service.config();
+                if !config.prefix.is_empty() || !config.prefix_schema.is_empty() {
+                    return Err(Error::Config(
+                        "Laravel's Oracle driver requires empty DB_PREFIX and DB_SCHEMA_PREFIX"
+                            .into(),
+                    )
+                    .into());
+                }
+                Ok(config.connect()?.raw)
+            });
+            Ok(connect)
         });
     }
 }
