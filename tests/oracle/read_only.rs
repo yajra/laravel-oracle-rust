@@ -15,6 +15,40 @@ fn rows<T: FromRow>(db: &Connection, data: &str, query: Query<'_, Connection>) -
 
 #[test]
 #[ignore = "requires Oracle test credentials"]
+fn selected_lobs_keep_unicode_and_distinguish_empty_from_null() -> Result<()> {
+    use laravel_oracle::Value;
+
+    let db = config()?.connect()?;
+    let text = "文🪴".repeat(20_000);
+    let values = db.select::<String>(
+        "select to_nclob(:1) from dual",
+        &[Value::Clob(text.clone())],
+    )?;
+    assert_eq!(values.len(), 1);
+    assert!(values[0] == text, "NCLOB contents changed");
+
+    let mut results = Vec::new();
+    for sql in [
+        "select empty_clob(), empty_blob() from dual",
+        "select to_clob(null), to_blob(null) from dual",
+    ] {
+        db.each::<(Value, Value)>(sql, &[], |row| {
+            results.push(row);
+            Ok(())
+        })?;
+    }
+    assert_eq!(
+        results,
+        [
+            (Value::Text(String::new()), Value::Bytes(Vec::new())),
+            (Value::Null, Value::Null),
+        ]
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Oracle test credentials"]
 fn plsql_clob_outputs_keep_supplementary_characters_at_read_boundaries() -> Result<()> {
     use laravel_oracle::{Output, Procedure, Value};
 

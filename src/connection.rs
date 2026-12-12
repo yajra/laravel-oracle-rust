@@ -6,7 +6,7 @@ use crate::{
 };
 use oracle::{
     Connector, InitParams, SqlValue,
-    sql_type::{OracleType, ToSql},
+    sql_type::{Blob, Clob, Nclob, OracleType, ToSql},
 };
 use std::{
     cell::{Cell, RefCell},
@@ -52,17 +52,25 @@ pub(crate) fn params(values: &[Value]) -> Vec<&dyn ToSql> {
     values.iter().map(|v| v as &dyn ToSql).collect()
 }
 
-pub(crate) fn read_clob(lob: Option<impl Read>) -> Result<Value> {
-    let Some(mut lob) = lob else {
-        return Ok(Value::Null);
-    };
-    // Fixed-size OCI character offsets can split a UTF-16 surrogate pair (ORA-22831).
+// Reading the whole locator handles empty BLOBs and avoids splitting UTF-16 surrogate pairs.
+fn read_lob(mut lob: impl Read) -> Result<Vec<u8>> {
     let mut bytes = Vec::new();
     lob.read_to_end(&mut bytes)
         .map_err(|e| match e.downcast::<oracle::Error>() {
             Ok(e) => Error::from(e),
-            Err(e) => Error::Decode(format!("reading CLOB: {e}")),
+            Err(e) => Error::Decode(format!("reading LOB: {e}")),
         })?;
+    Ok(bytes)
+}
+
+pub(crate) fn read_blob(lob: Option<Blob>) -> Result<Value> {
+    lob.map(read_lob).transpose().map(Value::from)
+}
+
+pub(crate) fn read_clob(lob: Option<impl Read>) -> Result<Value> {
+    let Some(bytes) = lob.map(read_lob).transpose()? else {
+        return Ok(Value::Null);
+    };
     String::from_utf8(bytes)
         .map(Value::Text)
         .map_err(|e| Error::Decode(format!("invalid CLOB text: {e}")))
@@ -73,7 +81,10 @@ impl Connection {
         let mut fields = Vec::with_capacity(row.column_info().len());
         for (index, info) in row.column_info().iter().enumerate() {
             let value = match info.oracle_type() {
-                OracleType::BLOB | OracleType::Raw(_) | OracleType::LongRaw => {
+                OracleType::CLOB => read_clob(row.get::<_, Option<Clob>>(index)?)?,
+                OracleType::NCLOB => read_clob(row.get::<_, Option<Nclob>>(index)?)?,
+                OracleType::BLOB => read_blob(row.get(index)?)?,
+                OracleType::Raw(_) | OracleType::LongRaw => {
                     Value::from(row.get::<_, Option<Vec<u8>>>(index)?)
                 }
                 kind @ (OracleType::Date
@@ -220,10 +231,23 @@ impl Connection {
         self.set_session_vars(&[("NLS_COMP", "BINARY"), ("NLS_SORT", "BINARY")])
     }
 
+    fn query_rows(
+        &self,
+        sql: &str,
+        values: &[Value],
+    ) -> Result<oracle::ResultSet<'static, oracle::Row>> {
+        // Implicit CLOB-to-text fetches can corrupt supplementary characters on OCI 21.
+        Ok(self
+            .raw
+            .statement(sql)
+            .lob_locator()
+            .build()?
+            .into_result_set(&params(values))?)
+    }
+
     /// Native Oracle placeholders are positional (:1, :2, ...).
     pub fn select<T: FromRow>(&self, sql: &str, values: &[Value]) -> Result<Vec<T>> {
-        self.raw
-            .query(sql, &params(values))?
+        self.query_rows(sql, values)?
             .map(|row| T::from_row(self.decode_row(row?)?))
             .collect()
     }
@@ -235,7 +259,7 @@ impl Connection {
         values: &[Value],
         mut f: impl FnMut(T) -> Result<()>,
     ) -> Result<()> {
-        for row in self.raw.query(sql, &params(values))? {
+        for row in self.query_rows(sql, values)? {
             f(T::from_row(self.decode_row(row?)?)?)?;
         }
         Ok(())
@@ -343,8 +367,7 @@ impl Query<'_, Connection> {
         let hidden = self.pagination_field();
         Ok(self
             .db
-            .raw
-            .query(&stmt.sql, &params(&stmt.bindings))?
+            .query_rows(&stmt.sql, &stmt.bindings)?
             .map(move |row| {
                 let mut row = self.db.decode_row(row?)?;
                 if let Some(name) = hidden {

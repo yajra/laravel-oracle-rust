@@ -107,7 +107,10 @@ impl Procedure {
 #[cfg(feature = "oci")]
 mod live {
     use super::*;
-    use crate::{Connection, Decode, FromRow, Row, Values};
+    use crate::{
+        Connection, Decode, FromRow, Row, Values,
+        connection::{read_blob, read_clob},
+    };
     use oracle::{
         SqlValue,
         sql_type::{Clob, OracleType, RefCursor, ToSql},
@@ -123,13 +126,11 @@ mod live {
             }
         }
         fn read(self, stmt: &oracle::Statement, name: &str) -> Result<Value> {
-            Ok(match self {
-                Self::Clob => {
-                    crate::connection::read_clob(stmt.bind_value::<_, Option<Clob>>(name)?)?
-                }
-                Self::Blob => Value::from(stmt.bind_value::<_, Option<Vec<u8>>>(name)?),
-                _ => Value::from(stmt.bind_value::<_, Option<String>>(name)?),
-            })
+            match self {
+                Self::Clob => read_clob(stmt.bind_value::<_, Option<Clob>>(name)?),
+                Self::Blob => read_blob(stmt.bind_value(name)?),
+                _ => Ok(Value::from(stmt.bind_value::<_, Option<String>>(name)?)),
+            }
         }
     }
 

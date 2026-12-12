@@ -557,39 +557,10 @@ fn batch_nulls_and_unicode_lob_updates() -> Result<()> {
         .filter(col("rank").eq(2))
         .first::<(String, Vec<u8>)>()?
         .unwrap();
-    if text != note || binary != bytes {
-        use oracle::sql_type::{Blob, Clob};
-        use std::io::Read;
-        let mut stmt = db
-            .native()
-            .statement(&format!(
-                "select notes, data from {} where rank = 2",
-                table.1
-            ))
-            .lob_locator()
-            .build()?;
-        let (mut clob, mut blob) = stmt.query_row_as::<(Clob, Blob)>(&[])?;
-        let mut raw_note = Vec::new();
-        let mut raw_bytes = Vec::new();
-        clob.read_to_end(&mut raw_note).unwrap();
-        blob.read_to_end(&mut raw_bytes).unwrap();
-        let charset = db.select::<String>(
-            "select value from nls_database_parameters where parameter='NLS_CHARACTERSET'",
-            &[],
-        )?;
-        let difference = |want: &[u8], got: &[u8]| {
-            let offset = want.iter().zip(got).position(|(a, b)| a != b);
-            (want.len(), got.len(), offset)
-        };
-        panic!(
-            "LOB mismatch using client {}, charset {charset:?}. (expected bytes, returned bytes, first difference) CLOB {:?}, BLOB {:?}, CLOB locator {:?}, BLOB locator {:?}",
-            oracle::Version::client()?,
-            difference(text.as_bytes(), note.as_bytes()),
-            difference(&bytes, &binary),
-            difference(text.as_bytes(), &raw_note),
-            difference(&bytes, &raw_bytes)
-        );
-    }
+    assert_eq!(note.len(), text.len());
+    assert!(text == note, "CLOB contents changed");
+    assert_eq!(binary.len(), bytes.len());
+    assert!(binary == bytes, "BLOB contents changed");
     Ok(())
 }
 
