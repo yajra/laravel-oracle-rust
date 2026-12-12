@@ -5,7 +5,11 @@ use Yajra\Oci8\Connectors\OracleConnector;
 use Yajra\Oci8\Oci8Connection;
 use Yajra\Oci8\Schema\OracleBlueprint;
 
-require $argv[1].'/vendor/autoload.php';
+if (PHP_SAPI !== 'cli' || ! isset($_SERVER['argv'][1])) {
+    throw new InvalidArgumentException('Pass the path to the Laravel OCI8 checkout.');
+}
+$root = $_SERVER['argv'][1];
+require $root.'/vendor/autoload.php';
 
 function emit(string $name, string $sql, array $bindings = []): void
 {

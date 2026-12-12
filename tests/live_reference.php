@@ -5,9 +5,13 @@ use Illuminate\Database\UniqueConstraintViolationException;
 use Yajra\Oci8\Connectors\OracleConnector;
 use Yajra\Oci8\Oci8Connection;
 
-require $argv[1].'/vendor/autoload.php';
+if (PHP_SAPI !== 'cli' || ! isset($_SERVER['argv'][1])) {
+    throw new InvalidArgumentException('Pass the path to the Laravel OCI8 checkout.');
+}
+$root = $_SERVER['argv'][1];
+require $root.'/vendor/autoload.php';
 
-$cfg = (require $argv[1].'/src/config/oracle.php')['oracle'];
+$cfg = (require $root.'/src/config/oracle.php')['oracle'];
 if (getenv('OCI8_TEST') !== '1' || $cfg['prefix_schema'] !== '' || $cfg['prefix'] !== '') {
     throw new RuntimeException('Use a dedicated schema with OCI8_TEST=1 and no prefix.');
 }
@@ -60,7 +64,7 @@ try {
             $table()->insert(['name' => 'Alice']);
         });
         throw new RuntimeException('Expected a unique constraint error');
-    } catch (UniqueConstraintViolationException $error) {
+    } catch (UniqueConstraintViolationException) {
         $report('rollback', $connect()->table($name)->orderBy('id')->pluck('name')->all());
     }
     $report('deleted', $table()->where('name', 'Abby')->delete());
