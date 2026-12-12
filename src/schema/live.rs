@@ -113,6 +113,16 @@ impl Schema<'_> {
         }
         let sql = column.sql(self.0.config(), Some(current.nullable))?;
         self.alter(table, &format!("modify ( {sql} )"))?;
+        // Oracle requires visibility changes in a separate MODIFY statement.
+        if let Some(invisible) = column.invisible
+            && invisible != current.invisible
+        {
+            let visibility = if invisible { "invisible" } else { "visible" };
+            self.alter(
+                table,
+                &format!("modify {} {visibility}", ident(&column.name)),
+            )?;
+        }
         if let Some(comment) = &column.comment {
             self.set_column_comment(table, &column.name, comment)?;
         }

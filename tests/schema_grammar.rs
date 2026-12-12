@@ -145,6 +145,12 @@ fn identifiers_enum_literals_and_comments_are_escaped_separately() -> Result<()>
 
 #[test]
 fn visibility_collation_and_virtual_columns_obey_version_gates() -> Result<()> {
+    let mut visible = Blueprint::new("events");
+    visible.string("name", 32).visible();
+    assert_eq!(
+        visible.alter_sql(&config(Version::V11g))?,
+        [r#"alter table "EVENTS" add ( "NAME" varchar2(32) not null )"#]
+    );
     let mut t = Blueprint::new("events");
     t.string("name", 32).invisible();
     assert!(t.to_sql(&config(Version::V11g)).is_err());

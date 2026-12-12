@@ -746,6 +746,21 @@ fn schema_metadata_handles_expressions_comments_and_invisible_columns() -> Resul
         db.table(&t.1).value::<String>("internal")?.as_deref(),
         Some("secret")
     );
+    let mut internal = Column::new("internal", Type::String(20));
+    schema.change(&t.1, internal.nullable())?;
+    assert!(schema.column(&t.1, "internal")?.invisible);
+    schema.change(&t.1, internal.visible())?;
+    assert!(!schema.column(&t.1, "internal")?.invisible);
+    let row = db.table(&t.1).find::<Row>(id)?.unwrap();
+    assert_eq!(row.get::<String>("internal")?, "secret");
+    schema.change(&t.1, internal.invisible())?;
+    assert!(schema.column(&t.1, "internal")?.invisible);
+    let row = db.table(&t.1).find::<Row>(id)?.unwrap();
+    assert!(row.get::<String>("internal").is_err());
+    assert_eq!(
+        db.table(&t.1).value::<String>("internal")?.as_deref(),
+        Some("secret")
+    );
     schema.set_table_comment(&t.1, "owner's table")?;
     schema.set_column_comment(&t.1, "code", "example")?;
     assert_eq!(
@@ -758,6 +773,15 @@ fn schema_metadata_handles_expressions_comments_and_invisible_columns() -> Resul
         .find(|r| r.get::<String>("name").unwrap() == t.1)
         .unwrap();
     assert_eq!(listed.get::<String>("comment")?, "owner's table");
+    schema.set_column_comment(&t.1, "code", "")?;
+    assert!(schema.column(&t.1, "code")?.comment.is_none());
+    schema.set_table_comment(&t.1, "")?;
+    let listed = schema
+        .tables(None)?
+        .into_iter()
+        .find(|r| r.get::<String>("name").unwrap() == t.1)
+        .unwrap();
+    assert_eq!(listed.get::<Option<String>>("comment")?, None);
     schema.drop_index(&idx)?;
     assert!(!schema.has_index(&t.1, &idx)?);
     Ok(())

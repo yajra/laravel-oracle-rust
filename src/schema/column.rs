@@ -98,7 +98,7 @@ pub struct Column {
     default: Option<String>,
     virtual_as: Option<String>,
     collation: Option<String>,
-    invisible: bool,
+    pub(super) invisible: Option<bool>,
     identity: Option<Identity>,
 }
 
@@ -116,7 +116,7 @@ impl Column {
             default: None,
             virtual_as: None,
             collation: None,
-            invisible: false,
+            invisible: None,
             identity: None,
         }
     }
@@ -174,7 +174,12 @@ impl Column {
         self
     }
     pub fn invisible(&mut self) -> &mut Self {
-        self.invisible = true;
+        self.invisible = Some(true);
+        self
+    }
+    /// Restore an invisible column to wildcard projections when changing it.
+    pub fn visible(&mut self) -> &mut Self {
+        self.invisible = Some(false);
         self
     }
     fn identity_mode(&self, version: Version) -> Option<Identity> {
@@ -197,12 +202,14 @@ impl Column {
             }
             sql.push_str(&format!(" collate {}", ident(collation)));
         }
-        if self.invisible && changing.is_none() {
-            if version < Version::V12c {
-                return Err(Error::Unsupported(
-                    "Invisible columns require Oracle 12c or newer.",
-                ));
-            }
+        if version < Version::V12c
+            && (self.invisible == Some(true) || (changing.is_some() && self.invisible.is_some()))
+        {
+            return Err(Error::Unsupported(
+                "Invisible columns require Oracle 12c or newer.",
+            ));
+        }
+        if self.invisible == Some(true) && changing.is_none() {
             sql.push_str(" invisible");
         }
         if let Some(expr) = &self.virtual_as {
