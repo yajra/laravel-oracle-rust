@@ -68,6 +68,37 @@ try {
     $lobId = $table()->insertLob(['name' => 'LOB', 'notes' => $notes], ['payload' => $bytes]);
     $record = $table()->where('id', $lobId)->first();
     $report('lobs', [$record->notes === $notes, $record->payload === $bytes]);
+
+    $rates = 'rates_'.bin2hex(random_bytes(4));
+    $schema->create($rates, function ($table) {
+        $table->integer('job_id');
+        $table->integer('amount');
+        $table->integer('inactive');
+    });
+    try {
+        $db->table($rates)->insert([
+            ['job_id' => 1, 'amount' => 80, 'inactive' => 0],
+            ['job_id' => 2, 'amount' => 30, 'inactive' => 0],
+            ['job_id' => 5, 'amount' => 25, 'inactive' => 1],
+        ]);
+        $joined = fn () => $db->table($name.' as j')->join($rates.' as r', 'j.id', '=', 'r.job_id');
+        $report('joined', $joined()->where('r.inactive', 0)->updateFrom(['budget' => $db->raw('r.amount')]));
+        $report('qualified', $joined()->where('r.inactive', 1)->update(['j.budget' => 40]));
+        $report('increment', $table()->where('id', 1)->incrementEach(['budget' => 4], ['name' => 'Alicia']));
+        $report('adjusted', $read());
+        $report('totals', [$table()->min('budget'), $table()->max('budget'), $table()->sum('budget'), $table()->avg('budget')]);
+        $report('distinct', $db->table($rates)->distinct(['inactive', 'amount'])->count());
+        $report('grouped', $db->table($rates)->select('inactive')->groupBy('inactive')->getCountForPagination());
+        $report('where-between', $db->table($name.' as j')->whereBetween(
+            $db->table($rates)->select('amount')->whereColumn('job_id', 'j.id')->where('inactive', 0),
+            [20, 50]
+        )->pluck('name')->all());
+        $report('top', $db->table($rates)->groupLimit(1, 'inactive')->orderByDesc('amount')->pluck('amount')->sort()->values()->all());
+        $report('union', $table()->select('name')->where('budget', '<', 40)
+            ->unionAll($table()->select('name')->where('budget', '>=', 40))->orderBy('name')->offset(1)->limit(2)->pluck('name')->all());
+    } finally {
+        $schema->drop($rates);
+    }
 } finally {
     $schema->drop($name);
 }

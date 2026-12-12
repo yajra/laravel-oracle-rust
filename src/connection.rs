@@ -1,7 +1,8 @@
 //! Native Oracle execution. A connection and its transaction stay on the same worker.
 use crate::{
-    Error, FromRow, OracleConfig, Query, Result, Row, Statement, Value, Values, col,
+    Decode, Error, FromRow, OracleConfig, Query, Result, Row, Statement, Value, Values, col,
     config::session_sql,
+    query::{Aggregate, Assignment},
 };
 use oracle::{
     Connector, InitParams, SqlValue,
@@ -290,29 +291,35 @@ impl Connection {
 }
 
 impl Query<'_, Connection> {
-    pub fn get<T: FromRow>(&self) -> Result<Vec<T>> {
+    /// Iterate over database rows without collecting them. Dropping the iterator closes the cursor.
+    pub fn cursor<T: FromRow>(&self) -> Result<impl Iterator<Item = Result<T>> + '_> {
         let stmt = self.retrieval_sql()?;
         let hidden = self.pagination_field();
-        self.db
+        Ok(self
+            .db
             .raw
             .query(&stmt.sql, &params(&stmt.bindings))?
-            .map(|row| {
+            .map(move |row| {
                 let mut row = self.db.decode_row(row?)?;
                 if let Some(name) = hidden {
                     row.strip_pagination(name);
                 }
                 T::from_row(row)
-            })
-            .collect()
+            }))
+    }
+    pub fn get<T: FromRow>(&self) -> Result<Vec<T>> {
+        self.cursor()?.collect()
     }
     pub fn first<T: FromRow>(&self) -> Result<Option<T>> {
-        Ok(self.clone().limit(1).get()?.into_iter().next())
+        self.take_first().cursor()?.next().transpose()
     }
     pub fn find<T: FromRow>(&self, id: impl Into<Value>) -> Result<Option<T>> {
         self.clone().filter(col("id").eq(id)).first()
     }
     pub fn exists(&self) -> Result<bool> {
-        Ok(self.first::<Row>()?.is_some())
+        let sql = self.exists_sql()?;
+        let matched: i32 = self.db.raw.query_row_as(&sql.sql, &params(&sql.bindings))?;
+        Ok(matched == 1)
     }
     pub fn pluck<T: FromRow>(&self, column: &str) -> Result<Vec<T>> {
         self.clone().select([column]).get()
@@ -324,6 +331,43 @@ impl Query<'_, Connection> {
         let sql = self.count_sql()?;
         Ok(self.db.raw.query_row_as(&sql.sql, &params(&sql.bindings))?)
     }
+    pub fn aggregate<T: Decode>(&self, function: Aggregate, column: &str) -> Result<T> {
+        let sql = self.aggregate_sql(function, column)?;
+        let row = self.db.raw.query_row(&sql.sql, &params(&sql.bindings))?;
+        self.db.decode_row(row)?.at(0)
+    }
+    pub fn min<T: Decode>(&self, column: &str) -> Result<Option<T>> {
+        self.aggregate(Aggregate::Min, column)
+    }
+    pub fn max<T: Decode>(&self, column: &str) -> Result<Option<T>> {
+        self.aggregate(Aggregate::Max, column)
+    }
+    pub fn avg<T: Decode>(&self, column: &str) -> Result<Option<T>> {
+        self.aggregate(Aggregate::Avg, column)
+    }
+    pub fn sum<T: Decode>(&self, column: &str) -> Result<T> {
+        let value = self.aggregate::<Option<T>>(Aggregate::Sum, column)?;
+        match value {
+            Some(n) => Ok(n),
+            None => T::decode(&Value::Integer(0)),
+        }
+    }
+    pub fn count_column(&self, column: &str) -> Result<u64> {
+        self.aggregate(Aggregate::Count, column)
+    }
+
+    #[cfg(feature = "laravel")]
+    pub fn paginate<T: FromRow>(&self, per_page: u64) -> Result<laravel::pagination::Paginator<T>> {
+        let page = laravel::pagination::current_page();
+        let per_page = per_page.max(1);
+        let paged = self.clone().for_page(page, per_page)?;
+        let total = self.count()?;
+        let items = if total == 0 { vec![] } else { paged.get()? };
+        Ok(laravel::pagination::Paginator::new(
+            items, total, per_page, page,
+        ))
+    }
+
     pub fn insert(&self, values: Values) -> Result<u64> {
         self.insert_many(&[values])
     }
@@ -358,6 +402,20 @@ impl Query<'_, Connection> {
     }
     pub fn update(&self, values: Values) -> Result<u64> {
         self.db.execute_statement(self.update_sql(&values)?)
+    }
+    pub fn update_from(&self, values: &[(&str, Assignment)]) -> Result<u64> {
+        self.db.execute_statement(self.update_from_sql(values)?)
+    }
+    pub fn increment_each(&self, amounts: &[(&str, i64)], extra: Values) -> Result<u64> {
+        self.db
+            .execute_statement(self.increment_each_sql(amounts, &extra)?)
+    }
+    pub fn decrement_each(&self, amounts: &[(&str, i64)], extra: Values) -> Result<u64> {
+        self.db
+            .execute_statement(self.decrement_each_sql(amounts, &extra)?)
+    }
+    pub fn decrement(&self, column: &str, amount: i64) -> Result<u64> {
+        self.decrement_each(&[(column, amount)], vec![])
     }
     pub fn increment(&self, column: &str, amount: i64) -> Result<u64> {
         self.db

@@ -10,3 +10,13 @@ rollback	["Alice","Bruno","Abby","Dana"]
 deleted	1
 final	[["1","Alice","12"],["2","Bruno","99"],["5","Dana","77"]]
 lobs	[true,true]
+joined	2
+qualified	1
+increment	1
+adjusted	[["1","Alicia","84"],["2","Bruno","30"],["5","Dana","40"],["7","LOB",null]]
+totals	["30","84","154","51.33333333333333333333333333333333333333"]
+distinct	3
+grouped	2
+where-between	["Bruno"]
+top	["25","80"]
+union	["Bruno","Dana"]

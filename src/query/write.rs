@@ -1,12 +1,35 @@
-use super::{Compiler, Error, OracleConfig, Query, Result, Statement, ident};
+use super::{Column, Compiler, Error, OracleConfig, Query, Result, Statement, ident};
 use crate::{Value, Values, Version};
 use std::collections::BTreeSet;
+
+/// A joined update can copy a column or set a bound value.
+#[derive(Clone, Debug)]
+pub enum Assignment {
+    Column(Column),
+    Value(Value),
+}
+impl From<Column> for Assignment {
+    fn from(value: Column) -> Self {
+        Self::Column(value)
+    }
+}
+impl<T: Into<Value>> From<T> for Assignment {
+    fn from(value: T) -> Self {
+        Self::Value(value.into())
+    }
+}
+
+// Oracle SET targets must be unqualified. Keep dots inside JSON paths intact.
+fn target(key: &str) -> &str {
+    let base = key.split("->").next().unwrap_or_default();
+    base.rfind('.').map_or(key, |dot| &key[dot + 1..])
+}
 
 fn columns(row: &Values) -> Result<Vec<String>> {
     let mut seen = BTreeSet::new();
     row.iter()
         .map(|(key, _)| {
-            let column = key.split("->").next().unwrap_or_default();
+            let column = target(key).split("->").next().unwrap_or_default();
             if column.is_empty() || column.contains('\0') {
                 return Err(Error::Invalid("expected a column name".into()));
             }
@@ -26,9 +49,12 @@ fn batch_columns(rows: &[Values]) -> Result<Vec<String>> {
         .first()
         .filter(|r| !r.is_empty())
         .ok_or_else(|| Error::Invalid("expected a non-empty batch".into()))?;
-    if first.iter().any(|(k, _)| k.contains("->")) {
+    if first
+        .iter()
+        .any(|(k, _)| k.contains("->") || k.contains('.'))
+    {
         return Err(Error::Invalid(
-            "JSON paths may only be used for updates".into(),
+            "use unqualified column names for inserts".into(),
         ));
     }
     if !rows
@@ -46,7 +72,7 @@ fn batch_columns(rows: &[Values]) -> Result<Vec<String>> {
 impl<D: AsRef<OracleConfig>> Query<'_, D> {
     fn insert_target(&self) -> Result<String> {
         self.plan.ensure_writable()?;
-        if self.plan.joined() || !self.plan.filters.is_empty() {
+        if self.plan.joined() || self.plan.limited() || !self.plan.filters.is_empty() {
             return Err(Error::Invalid("inserts require an unfiltered table".into()));
         }
         self.db.as_ref().table_name(&self.plan.table)
@@ -171,13 +197,44 @@ impl<D: AsRef<OracleConfig>> Query<'_, D> {
     }
 
     pub fn update_sql(&self, row: &Values) -> Result<Statement> {
+        self.adjust_sql(&[], row, false)
+    }
+
+    pub fn increment_each_sql(&self, amounts: &[(&str, i64)], extra: &Values) -> Result<Statement> {
+        self.adjust_sql(amounts, extra, false)
+    }
+
+    pub fn decrement_each_sql(&self, amounts: &[(&str, i64)], extra: &Values) -> Result<Statement> {
+        self.adjust_sql(amounts, extra, true)
+    }
+
+    fn adjust_sql(
+        &self,
+        amounts: &[(&str, i64)],
+        row: &Values,
+        subtract: bool,
+    ) -> Result<Statement> {
         self.plan.ensure_writable()?;
-        if row.is_empty() {
+        if row.is_empty() && amounts.is_empty() {
             return Err(Error::Invalid("empty update".into()));
         }
         let mut c = Compiler::new(self.db.as_ref());
         let mut sets = Vec::new();
-        for ((key, value), name) in row.iter().zip(columns(row)?) {
+        let names = columns(row)?;
+        let mut seen: BTreeSet<_> = names.iter().cloned().collect();
+        for &(key, amount) in amounts {
+            let key = target(key);
+            let name = ident(key);
+            if key.is_empty() || key.contains("->") || !seen.insert(name.clone()) {
+                return Err(Error::Invalid(
+                    "invalid or duplicate increment column".into(),
+                ));
+            }
+            let sign = if subtract { "-" } else { "+" };
+            sets.push(format!("{name} = {name} {sign} {}", c.bind(&amount.into())));
+        }
+        for ((key, value), name) in row.iter().zip(names) {
+            let key = target(key);
             if key.contains("->") {
                 if c.config.server_version < Version::V19c {
                     return Err(Error::Unsupported(
@@ -188,6 +245,13 @@ impl<D: AsRef<OracleConfig>> Query<'_, D> {
                 let (bind, format) = match value {
                     Value::Bool(v) => (c.bind(&Value::Text(v.to_string())), " FORMAT JSON"),
                     Value::Null => (c.bind(&Value::Text("null".into())), " FORMAT JSON"),
+                    Value::Integer(i) => (c.bind(&Value::Text(i.to_string())), " FORMAT JSON"),
+                    Value::Float(f) if f.is_finite() => {
+                        (c.bind(&Value::Text(f.to_string())), " FORMAT JSON")
+                    }
+                    Value::Float(_) => {
+                        return Err(Error::Invalid("expected a finite JSON number".into()));
+                    }
                     Value::Json(_) => (c.bind(value), " FORMAT JSON"),
                     _ => (c.bind(value), ""),
                 };
@@ -202,23 +266,67 @@ impl<D: AsRef<OracleConfig>> Query<'_, D> {
     }
 
     pub fn increment_sql(&self, column: &str, amount: i64) -> Result<Statement> {
-        self.plan.ensure_writable()?;
-        let mut c = Compiler::new(self.db.as_ref());
-        let column = ident(column);
-        let bind = c.bind(&amount.into());
-        self.finish_update(c, format!("{column} = {column} + {bind}"))
+        self.increment_each_sql(&[(column, amount)], &vec![])
     }
 
+    /// MERGE by ROWID so join predicates and source-column expressions have the same scope.
+    pub fn update_from_sql(&self, values: &[(&str, Assignment)]) -> Result<Statement> {
+        self.plan.ensure_writable()?;
+        if values.is_empty() {
+            return Err(Error::Invalid("empty update".into()));
+        }
+        let mut c = Compiler::new(self.db.as_ref());
+        let table = c.config.aliased_table(&self.plan.table)?;
+        let reference = ident(&format!(
+            "{}{}",
+            c.config.prefix,
+            self.plan.target_reference()
+        ));
+        let mut seen = BTreeSet::new();
+        let mut sets = Vec::new();
+        let mut fields = vec![format!("{reference}.rowid as laravel_rowid")];
+        for (index, (key, value)) in values.iter().enumerate() {
+            let key = target(key);
+            let name = ident(key);
+            if key.is_empty() || key.contains("->") || !seen.insert(name.clone()) {
+                return Err(Error::Invalid("invalid or duplicate update column".into()));
+            }
+            let expr = match value {
+                Assignment::Column(column) => c.column(&column.0)?,
+                Assignment::Value(value) => c.bind(value),
+            };
+            if self.plan.joined() {
+                fields.push(format!("{expr} as laravel_value_{index}"));
+                sets.push(format!("{name} = laravel_source.laravel_value_{index}"));
+            } else {
+                sets.push(format!("{name} = {expr}"));
+            }
+        }
+        let sets = sets.join(", ");
+        if !self.plan.joined() {
+            return self.finish_update(c, sets);
+        }
+        if self.plan.limited() {
+            return Err(Error::Invalid("cannot limit a joined MERGE".into()));
+        }
+        let source = c.select_projected(&self.plan, Some(&fields.join(", ")))?;
+        Ok(c.finish(format!("merge into {table} using ({source}) laravel_source on (laravel_source.laravel_rowid = {reference}.rowid) when matched then update set {sets}")))
+    }
+
+    fn write_conditions(&self, c: &mut Compiler<'_>) -> Result<String> {
+        if self.plan.joined() || self.plan.limited() {
+            let mut sub = self.plan.clone();
+            // An outer view interprets ROWID as its own pseudocolumn unless we alias it.
+            sub.columns = vec![format!("{}.rowid as laravel_rowid", sub.target_reference())];
+            sub.json_columns.clear();
+            Ok(format!(" where rowid in ({})", c.select(&sub)?))
+        } else {
+            c.conditions(&self.plan.filters, "where")
+        }
+    }
     fn finish_update(&self, mut c: Compiler<'_>, sets: String) -> Result<Statement> {
         let table = c.config.aliased_table(&self.plan.table)?;
-        let conditions = if self.plan.joined() {
-            let mut sub = self.plan.clone();
-            let reference = sub.table.split_whitespace().next_back().unwrap_or_default();
-            sub.columns = vec![format!("{reference}.rowid")];
-            format!(" where rowid in ({})", c.select(&sub)?)
-        } else {
-            c.conditions(&self.plan.filters, "where")?
-        };
+        let conditions = self.write_conditions(&mut c)?;
         Ok(c.finish(format!("update {table} set {sets}{conditions}")))
     }
 
@@ -226,14 +334,8 @@ impl<D: AsRef<OracleConfig>> Query<'_, D> {
         self.plan.ensure_writable()?;
         let mut c = Compiler::new(self.db.as_ref());
         let table = c.config.aliased_table(&self.plan.table)?;
-        let joins = c.joins(&self.plan)?;
-        let conditions = c.conditions(&self.plan.filters, "where")?;
-        let sql = if self.plan.joined() {
-            format!("delete (select * from {table}{joins}{conditions})")
-        } else {
-            format!("delete from {table}{conditions}")
-        };
-        Ok(c.finish(sql))
+        let conditions = self.write_conditions(&mut c)?;
+        Ok(c.finish(format!("delete from {table}{conditions}")))
     }
 
     pub fn truncate_sql(&self, cascade: bool) -> Result<Statement> {

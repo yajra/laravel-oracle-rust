@@ -5,6 +5,27 @@ use super::{
 use crate::Version;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Aggregate {
+    Min,
+    Max,
+    Sum,
+    Avg,
+    Count,
+}
+
+impl Aggregate {
+    fn sql(self) -> &'static str {
+        match self {
+            Self::Min => "min",
+            Self::Max => "max",
+            Self::Sum => "sum",
+            Self::Avg => "avg",
+            Self::Count => "count",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Join {
     Inner,
     Left,
@@ -53,22 +74,36 @@ impl Select {
             ..Self::default()
         }
     }
+    pub(super) fn target_reference(&self) -> &str {
+        self.table
+            .split_whitespace()
+            .next_back()
+            .unwrap_or_default()
+            .rsplit('.')
+            .next()
+            .unwrap_or_default()
+    }
     #[cfg(feature = "oci")]
     pub(super) fn simple_table(&self) -> bool {
         self.from.is_none() && self.unions.is_empty() && !self.joined()
+    }
+    pub(super) fn limited(&self) -> bool {
+        self.limit.is_some() || self.offset.is_some()
     }
     pub(super) fn joined(&self) -> bool {
         !self.joins.is_empty()
     }
     pub(super) fn ensure_writable(&self) -> Result<()> {
         if self.from.is_some()
+            || self.lock.is_some()
+            || self.distinct
             || !self.unions.is_empty()
             || !self.groups.is_empty()
             || !self.havings.is_empty()
             || self.group_limit.is_some()
         {
             return Err(Error::Invalid(
-                "cannot write to a derived, grouped or union query".into(),
+                "cannot write to a locked, distinct, derived, grouped or union query".into(),
             ));
         }
         Ok(())
@@ -164,6 +199,16 @@ impl<D: AsRef<OracleConfig>> Query<'_, D> {
         });
         self
     }
+    pub fn cross_join_sub(mut self, sub: Self, alias: &str) -> Self {
+        self.plan.joins.push(Joining {
+            kind: Join::Cross,
+            table: alias.into(),
+            subquery: Some(Box::new(sub.plan)),
+            on: None,
+            lateral: false,
+        });
+        self
+    }
     pub fn join_lateral(mut self, kind: Join, sub: Self, alias: &str) -> Self {
         self.plan.joins.push(Joining {
             kind,
@@ -183,17 +228,94 @@ impl<D: AsRef<OracleConfig>> Query<'_, D> {
         self
     }
 
-    pub fn count_sql(&self) -> Result<Statement> {
+    /// Page numbers start at one. Take a copy of a query to reuse its filters for another page.
+    pub fn for_page(self, page: u64, per_page: u64) -> Result<Self> {
+        if page == 0 || per_page == 0 {
+            return Err(Error::Invalid("page and per_page must be positive".into()));
+        }
+        let offset = (page - 1)
+            .checked_mul(per_page)
+            .ok_or_else(|| Error::Invalid("pagination overflow".into()))?;
+        checked_end(offset, per_page)?;
+        Ok(self.offset(offset).limit(per_page))
+    }
+
+    fn unpaged(&self) -> Select {
         let mut plan = self.plan.clone();
-        plan.orders.clear();
+        if plan.group_limit.is_none() {
+            plan.orders.clear();
+        }
         plan.limit = None;
         plan.offset = None;
         plan.lock = None;
+        plan
+    }
+
+    /// Count the result before pagination. Preserve groupings, multi-column DISTINCT and unions.
+    pub fn count_sql(&self) -> Result<Statement> {
+        let plan = self.unpaged();
         let mut c = Compiler::new(self.db.as_ref());
-        let sql = c.select(&plan)?;
+        if !plan.distinct
+            && plan.unions.is_empty()
+            && plan.group_limit.is_none()
+            && plan.groups.is_empty()
+            && plan.havings.is_empty()
+        {
+            let sql = c.select_projected(&plan, Some("count(*) as \"AGGREGATE\""))?;
+            return Ok(c.finish(sql));
+        }
+        let sql = if !plan.distinct && plan.unions.is_empty() && plan.group_limit.is_none() {
+            c.select_projected(&plan, Some("1"))?
+        } else {
+            c.select(&plan)?
+        };
         Ok(c.finish(format!(
             "select count(*) as \"AGGREGATE\" from ({sql}) \"LARAVEL_COUNT\""
         )))
+    }
+
+    pub fn aggregate_sql(&self, aggregate: Aggregate, column: &str) -> Result<Statement> {
+        if aggregate == Aggregate::Count && column == "*" {
+            return self.count_sql();
+        }
+        let mut plan = self.unpaged();
+        let mut c = Compiler::new(self.db.as_ref());
+        let func = aggregate.sql();
+        let field = c.column(column)?;
+        let sql = if !plan.unions.is_empty()
+            || plan.group_limit.is_some()
+            || !plan.groups.is_empty()
+            || !plan.havings.is_empty()
+        {
+            let sub = c.select(&plan)?;
+            format!("{func}({field}) as \"AGGREGATE\" from ({sub}) \"LARAVEL_AGGREGATE\"")
+        } else {
+            let modifier = if plan.distinct { "distinct " } else { "" };
+            plan.distinct = false;
+            let expr = format!("{func}({modifier}{field}) as \"AGGREGATE\"");
+            let sql = c.select_projected(&plan, Some(&expr))?;
+            return Ok(c.finish(sql));
+        };
+        Ok(c.finish(format!("select {sql}")))
+    }
+
+    pub fn exists_sql(&self) -> Result<Statement> {
+        let mut plan = self.plan.clone();
+        plan.lock = None;
+        let mut c = Compiler::new(self.db.as_ref());
+        let sub = c.select(&plan)?;
+        Ok(c.finish(format!(
+            "select case when exists ({sub}) then 1 else 0 end from dual"
+        )))
+    }
+
+    #[cfg(feature = "oci")]
+    pub(crate) fn take_first(&self) -> Self {
+        let mut q = self.clone();
+        if q.plan.group_limit.is_none() {
+            q.plan.limit = Some(q.plan.limit.unwrap_or(1).min(1));
+        }
+        q
     }
 
     #[cfg(feature = "oci")]
@@ -317,6 +439,14 @@ impl Compiler<'_> {
     }
 
     pub(super) fn select(&mut self, q: &Select) -> Result<String> {
+        self.select_projected(q, None)
+    }
+
+    pub(super) fn select_projected(
+        &mut self,
+        q: &Select,
+        override_columns: Option<&str>,
+    ) -> Result<String> {
         let modern = self.config.server_version >= Version::V12c && q.lock.is_none();
         let mut sql = "select ".to_owned();
         if modern
@@ -329,7 +459,10 @@ impl Compiler<'_> {
         if q.distinct {
             sql.push_str("distinct ");
         }
-        let mut projection = self.projection(q)?;
+        let mut projection = match override_columns {
+            Some(sql) => sql.to_owned(),
+            None => self.projection(q)?,
+        };
         let mut order = self.order(q)?;
         if let Some((_, column)) = &q.group_limit {
             if !q.unions.is_empty() || q.lock.is_some() {

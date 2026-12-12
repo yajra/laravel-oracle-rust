@@ -9,9 +9,12 @@ mod write;
 
 use crate::{Error, OracleConfig, Result, Value};
 pub(crate) use expression::ident;
-pub use expression::{Column, DatePart, Op, Order, Predicate, RegexMode, col, exists};
+pub use expression::{
+    Column, DatePart, Op, Order, Predicate, RegexMode, between_query, col, exists,
+};
 use select::Select;
-pub use select::{Join, Lock};
+pub use select::{Aggregate, Join, Lock};
+pub use write::Assignment;
 
 #[derive(Clone, PartialEq, Default)]
 pub struct Statement {

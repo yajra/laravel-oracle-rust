@@ -148,6 +148,88 @@ fn matches_php_live_results_and_rollback() -> Result<()> {
             record.get::<Vec<u8>>("payload")? == bytes
         ]
     );
+    use laravel_oracle::query::{Join, between_query};
+    let rates = Table::new(&db, |t| {
+        t.integer("job_id");
+        t.integer("amount");
+        t.integer("inactive");
+    })?;
+    let rate = || db.table(&rates.1);
+    rate().insert_many(&[
+        values!["job_id"=>1,"amount"=>80,"inactive"=>0],
+        values!["job_id"=>2,"amount"=>30,"inactive"=>0],
+        values!["job_id"=>5,"amount"=>25,"inactive"=>1],
+    ])?;
+    let joined = || {
+        db.table(&format!("{} as j", jobs.1)).join(
+            Join::Inner,
+            &format!("{} as r", rates.1),
+            col("j.id").eq_column(col("r.job_id")),
+        )
+    };
+    record!(
+        "joined",
+        joined()
+            .filter(col("r.inactive").eq(0))
+            .update_from(&[("budget", col("r.amount").into())])?
+    );
+    record!(
+        "qualified",
+        joined()
+            .filter(col("r.inactive").eq(1))
+            .update(values!["j.budget"=>40])?
+    );
+    record!(
+        "increment",
+        table()
+            .filter(col("id").eq(1))
+            .increment_each(&[("budget", 4)], values!["name"=>"Alicia"])?
+    );
+    record!("adjusted", read()?);
+    record!(
+        "totals",
+        [
+            table().min::<String>("budget")?,
+            table().max::<String>("budget")?,
+            Some(table().sum::<String>("budget")?),
+            table().avg::<String>("budget")?
+        ]
+    );
+    record!(
+        "distinct",
+        rate().select(["inactive", "amount"]).distinct().count()?
+    );
+    record!(
+        "grouped",
+        rate().select(["inactive"]).group_by("inactive").count()?
+    );
+    let amount = rate()
+        .select(["amount"])
+        .filter(col("job_id").eq_column(col("j.id")))
+        .filter(col("inactive").eq(0));
+    record!(
+        "where-between",
+        db.table(&format!("{} as j", jobs.1))
+            .filter(between_query(amount, 20, 50))
+            .pluck::<String>("name")?
+    );
+    let mut top = rate()
+        .group_limit(1, "inactive")
+        .order_by(col("amount").desc())
+        .pluck::<String>("amount")?;
+    top.sort();
+    record!("top", top);
+    record!(
+        "union",
+        table()
+            .select(["name"])
+            .filter(col("budget").lt(40))
+            .union_all(table().select(["name"]).filter(col("budget").ge(40)))
+            .order_by("name")
+            .offset(1)
+            .limit(2)
+            .pluck::<String>("name")?
+    );
     assert_eq!(captured, include_str!("live.tsv"));
     Ok(())
 }
@@ -409,5 +491,121 @@ fn batch_nulls_and_unicode_lob_updates() -> Result<()> {
         .first::<(String, Vec<u8>)>()?
         .unwrap();
     assert!(text == note && binary == bytes);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Oracle test credentials"]
+fn page_writes_and_streamed_reads() -> Result<()> {
+    for version in [Version::V11g, Version::V23ai] {
+        let mut cfg = config()?;
+        cfg.server_version = version;
+        let db = cfg.connect()?;
+        let tasks = Table::new(&db, |t| {
+            t.id();
+            t.integer("score");
+            t.integer("rank").nullable();
+        })?;
+        let q = || db.table(&tasks.1);
+        assert!(!q().exists()?);
+        assert_eq!(q().sum::<i64>("score")?, 0);
+        assert_eq!(q().min::<i64>("score")?, None);
+        assert_eq!(q().avg::<f64>("score")?, None);
+        q().insert_many(&[
+            values!["score"=>10],
+            values!["score"=>20],
+            values!["score"=>30],
+        ])?;
+        assert!(q().exists()?);
+        assert!(!q().limit(0).exists()?);
+        assert!(q().limit(0).first::<Row>()?.is_none());
+        let page = q().order_by("id").for_page(2, 1)?;
+        assert_eq!(page.count()?, 3);
+        assert_eq!(page.update(values!["score"=>22,"rank"=>3])?, 1);
+        assert_eq!(q().count_column("rank")?, 1);
+        assert_eq!(
+            q().filter(col("rank").is_not_null())
+                .decrement_each(&[("score", 2), ("rank", 1)], values![])?,
+            1
+        );
+        assert_eq!(page.first::<Row>()?.unwrap().get::<i64>("rank")?, 2);
+        assert_eq!(q().order_by("id").pluck::<i64>("score")?, [10, 20, 30]);
+        assert_eq!(page.delete()?, 1);
+        let scores = q().select(["score"]).order_by("id");
+        let mut cursor = scores.cursor::<i64>()?;
+        assert_eq!(cursor.next().transpose()?, Some(10));
+        assert_eq!(cursor.next().transpose()?, Some(30));
+        assert!(cursor.next().is_none());
+        assert_eq!(q().update_from(&[("rank", 1.into())])?, 2);
+        assert_eq!(q().distinct().count_column("rank")?, 1);
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Oracle test credentials"]
+fn joins_use_the_target_rows_and_preserve_binding_order() -> Result<()> {
+    use laravel_oracle::query::{Join, exists};
+    let cfg = config()?;
+    let db = cfg.connect()?;
+    let tasks = Table::new(&db, |t| {
+        t.id();
+        t.integer("cost");
+    })?;
+    let parts = Table::new(&db, |t| {
+        t.id();
+        t.integer("task_id");
+        t.integer("amount");
+    })?;
+    db.table(&tasks.1)
+        .insert_many(&[values!["cost"=>10], values!["cost"=>20]])?;
+    db.table(&parts.1).insert_many(&[
+        values!["task_id"=>1,"amount"=>5],
+        values!["task_id"=>1,"amount"=>7],
+    ])?;
+    let main = || db.table(&format!("{} t", tasks.1));
+    let sub = || {
+        db.table(&parts.1)
+            .select(["amount"])
+            .filter(col("task_id").eq_column(col("t.id")))
+            .filter(col("amount").gt(4))
+            .order_by(col("amount").desc())
+            .limit(1)
+    };
+    let saved = main()
+        .join_lateral(Join::Left, sub(), "p")
+        .select(["t.id", "p.amount"])
+        .order_by("t.id")
+        .get::<(i64, Option<i64>)>()?;
+    assert_eq!(saved, [(1, Some(7)), (2, None)]);
+    assert_eq!(main().filter(exists(sub())).count()?, 1);
+    let single = db
+        .table(&parts.1)
+        .select(["amount"])
+        .filter(col("amount").eq(5));
+    assert_eq!(main().cross_join_sub(single.clone(), "p").count()?, 2);
+    assert_eq!(
+        db.table("unused")
+            .from_sub(single, "s")
+            .value::<i64>("s.amount")?,
+        Some(5)
+    );
+    let joined = || {
+        main().join(
+            Join::Inner,
+            &format!("{} p", parts.1),
+            col("t.id").eq_column(col("p.task_id")) & col("p.amount").eq(7),
+        )
+    };
+    assert_eq!(
+        joined()
+            .filter(col("t.cost").lt(11))
+            .update_from(&[("t.cost", col("p.amount").into())])?,
+        1
+    );
+    assert_eq!(main().order_by("t.id").pluck::<i64>("t.cost")?, [7, 20]);
+    assert_eq!(joined().delete()?, 1);
+    assert_eq!(main().pluck::<i64>("t.id")?, [2]);
+    assert_eq!(db.table(&parts.1).count()?, 2);
     Ok(())
 }

@@ -65,6 +65,7 @@ enum Condition {
     JsonLength(Op, Value),
     JsonContains(Vec<Value>),
     InQuery(Box<Select>),
+    BetweenQuery(Box<Select>, Value, Value),
     Exists(Box<Select>),
     Group(Box<Predicate>, bool, Box<Predicate>),
     Not(Box<Predicate>),
@@ -98,6 +99,19 @@ impl Not for Predicate {
 
 pub fn exists<D>(query: Query<'_, D>) -> Predicate {
     col("").predicate(Condition::Exists(Box::new(query.plan)))
+}
+
+/// Compare a scalar subquery to inclusive bounds, keeping its bindings first.
+pub fn between_query<D>(
+    query: Query<'_, D>,
+    low: impl Into<Value>,
+    high: impl Into<Value>,
+) -> Predicate {
+    col("").predicate(Condition::BetweenQuery(
+        Box::new(query.plan),
+        low.into(),
+        high.into(),
+    ))
 }
 
 impl Column {
@@ -315,6 +329,14 @@ impl Compiler<'_> {
             }
             Not(a) => return Ok(format!("not ({})", self.predicate(a)?)),
             Exists(q) => return Ok(format!("exists ({})", self.select(q)?)),
+            BetweenQuery(q, a, b) => {
+                return Ok(format!(
+                    "({}) between {} and {}",
+                    self.select(q)?,
+                    self.bind(a),
+                    self.bind(b)
+                ));
+            }
             JsonKey => {
                 let (field, path) = self.field_path(&p.name, false)?;
                 return Ok(format!("json_exists({field}, {path})"));

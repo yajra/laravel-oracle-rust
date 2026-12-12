@@ -21,6 +21,19 @@ fn application() -> laravel::foundation::ApplicationBuilder {
                     )
                 });
                 route.get("/oracle", live);
+                route.get("/page", async |db: Inject<Oracle>| -> laravel::Result<_> {
+                    let page = db
+                        .run(|conn| {
+                            let dual = || conn.table("dual").select(["dummy"]);
+                            dual()
+                                .union_all(dual())
+                                .union_all(dual())
+                                .order_by("dummy")
+                                .paginate::<Row>(2)
+                        })
+                        .await?;
+                    Ok(laravel::http::Json(page))
+                });
             });
         })
 }
@@ -58,6 +71,15 @@ async fn handler_uses_real_oracle_session() {
         .await
         .assert_ok()
         .assert_json_path("0.dummy", "X");
+    app.get("/api/page?page=2")
+        .await
+        .assert_ok()
+        .assert_json_path("data.0.dummy", "X")
+        .assert_json_path("current_page", 2)
+        .assert_json_path("per_page", 2)
+        .assert_json_path("from", 3)
+        .assert_json_path("last_page", 2)
+        .assert_json_path("total", 3);
 }
 
 mod accounts {
