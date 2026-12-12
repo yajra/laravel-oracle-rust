@@ -85,7 +85,7 @@ The provider reads Laravel's environment, including its loaded `.env`. The stand
 | `DB_PREFIX`, `DB_SCHEMA_PREFIX`, `ORA_MAX_NAME_LEN` | Table prefix, schema qualification and generated object name limit. The limit defaults to 30 bytes. |
 | `DB_SERVER_VERSION` | SQL compatibility defaults to `11g`. The other feature levels are `12c`, `12cR2`, `19c`, `21c` and `23ai`. Configure the server you target. |
 | `DB_EDITION` | Defaults to `ora$base`. An empty value omits the edition. |
-| `DB_CONNECT_TIMEOUT`, `DB_LOAD_BALANCE`, `DB_RETRY_COUNT`, `DB_RETRY_DELAY`, `DB_TRANSPORT_CONNECT_TIMEOUT`, `DB_EXPIRE_TIME` | Oracle Net descriptor options follow the version gates in the PHP connector. |
+| `DB_CONNECT_TIMEOUT`, `DB_LOAD_BALANCE`, `DB_RETRY_COUNT`, `DB_RETRY_DELAY`, `DB_TRANSPORT_CONNECT_TIMEOUT`, `DB_EXPIRE_TIME` | Oracle Net descriptor options depend on the configured server version. |
 
 To use Oracle alongside another Laravel database, provide a separate config through `.with_config(|config, _| { config.set(oracle_settings.clone()); })`. For one request, `db.dynamic(|cfg| cfg.schema = Some("SALES".into()))` returns an independent service. Session defaults can be customized using `session_vars`, `schema`, `session` and `edition`, in that order. Set `skip_session_vars` to bypass initialization. Use `set_schema` for the session's current schema and `set_schema_prefix` for SQL qualification.
 
@@ -166,12 +166,7 @@ cargo test --locked --no-default-features
 cargo test --locked --no-default-features --features oci
 ```
 
-[SQL fixtures](tests/reference.tsv) cover connection descriptors, version-specific SQL and binds, schema DDL and PL/SQL calls. [Live fixtures](tests/live.tsv) compare ordered values, metadata, writes and rollback against PHP. Regenerate from a Laravel OCI8 13.14.1 checkout with its Composer dependencies.
-
-```sh
-php tests/reference.php /path/to/laravel-oci8 | diff -u tests/reference.tsv -
-OCI8_TEST=1 php tests/live_reference.php /path/to/laravel-oci8 | diff -u tests/live.tsv -
-```
+All tests run in Rust. [SQL fixtures](tests/reference.tsv) record connection descriptors, version-specific SQL, binds, schema DDL and PL/SQL calls from [Laravel OCI8 13.14.1](https://github.com/yajra/laravel-oci8/tree/f9fc97af7110faa20cee942ae3da9823b3a7ac15). [Live fixtures](tests/live.tsv) record ordered results, metadata, writes and rollback from the same version. The [original fixture generators](https://github.com/yajra/laravel-oracle-rust/tree/a5e131f8c1e6c165c044235f2f72944bca1e46d5/tests) are available in Git history. Running the tests requires neither PHP nor Composer.
 
 Only run live tests in a **disposable** Oracle schema. Use `DB_SERVER_VERSION=23ai`, empty table and schema prefixes and a user able to create tables, indexes, triggers, sequences, functions and procedures. The Oracle Text case requires Oracle Text and `CTXAPP`. The export case needs the original `exp` and `imp` executables. Both commands below use `DB_USERNAME` and `DB_PASSWORD`.
 

@@ -6,7 +6,7 @@ rust-version = "1.99"
 description = "Oracle database access and query building for Laravel for Rust"
 license = "MIT"
 repository = "https://github.com/yajra/laravel-oracle-rust"
-include = ["src/**", "README.md", "LICENSE.md", ".env.example", "examples/**", "tests/**"]
+include = ["src/**", "README.md", "LICENSE.md", ".env.example", "examples/**", "tests/**/*.rs", "tests/*.tsv"]
 
 [lib]
 name = "laravel_oracle"
