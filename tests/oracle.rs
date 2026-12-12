@@ -512,21 +512,17 @@ fn json_native_and_clob_paths() -> Result<()> {
                 .count()?,
             1
         );
+        let cache_size = db.native().stmt_cache_size()?;
         db.schema()
             .add(&table.1, Column::new("new_value", Type::Integer).nullable())?;
         let refreshed = q().find::<Row>(id)?.unwrap();
+        assert_eq!(db.native().stmt_cache_size()?, cache_size);
         let fields = refreshed
             .fields()
             .iter()
             .map(|(name, _)| name.clone())
             .collect::<Vec<_>>();
-        let dictionary = db.schema().column_listing(&table.1)?;
-        assert_eq!(
-            fields,
-            dictionary,
-            "post-DDL projection on {version:?} using client {}",
-            oracle::Version::client()?
-        );
+        assert_eq!(fields, db.schema().column_listing(&table.1)?);
         assert_eq!(refreshed.get::<Option<i64>>("new_value")?, None);
     }
     Ok(())

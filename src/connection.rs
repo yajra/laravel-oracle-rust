@@ -110,6 +110,7 @@ pub struct Connection {
     config: OracleConfig,
     depth: Cell<u32>,
     formats: RefCell<crate::temporal::Formats>,
+    refresh_statements: Cell<bool>,
     pub(crate) json_columns: RefCell<crate::query::JsonColumns>,
 }
 
@@ -161,6 +162,7 @@ impl Connection {
             formats: RefCell::new(crate::temporal::Formats::new(&config)),
             config,
             depth: Cell::new(0),
+            refresh_statements: Cell::new(false),
             json_columns: RefCell::default(),
         })
     }
@@ -236,6 +238,16 @@ impl Connection {
         sql: &str,
         values: &[Value],
     ) -> Result<oracle::ResultSet<'static, oracle::Row>> {
+        // OCI 21 can reuse the old SELECT * column list after ALTER TABLE.
+        // Flush once after a group of changes, preserving the session's cache limit.
+        if self.refresh_statements.get() {
+            let size = self.raw.stmt_cache_size()?;
+            if size > 0 {
+                self.raw.set_stmt_cache_size(0)?;
+                self.raw.set_stmt_cache_size(size)?;
+            }
+            self.refresh_statements.set(false);
+        }
         // Implicit CLOB-to-text fetches can corrupt supplementary characters on OCI 21.
         Ok(self
             .raw
@@ -265,9 +277,10 @@ impl Connection {
         Ok(())
     }
 
-    /// Clear cached JSON metadata after DDL on another session or through `native()`.
+    /// Refresh JSON metadata and OCI result columns after DDL on another session or through `native()`.
     pub fn clear_metadata_cache(&self) {
         self.json_columns.borrow_mut().clear();
+        self.refresh_statements.set(true);
     }
 
     pub fn execute(&self, sql: &str, values: &[Value]) -> Result<u64> {
