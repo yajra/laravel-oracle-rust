@@ -420,7 +420,7 @@ fn session_formats_and_precision() -> Result<()> {
 #[ignore = "requires Oracle test credentials"]
 fn json_native_and_clob_paths() -> Result<()> {
     use laravel_oracle::query::Op;
-    for version in [Version::V19c, Version::V23ai] {
+    for version in [Version::V19c, config()?.server_version] {
         let mut cfg = config()?;
         cfg.server_version = version;
         let db = cfg.connect()?;
@@ -521,7 +521,7 @@ fn batch_nulls_and_unicode_lob_updates() -> Result<()> {
 #[test]
 #[ignore = "requires Oracle test credentials"]
 fn page_writes_and_streamed_reads() -> Result<()> {
-    for version in [Version::V11g, Version::V23ai] {
+    for version in [Version::V11g, config()?.server_version] {
         let mut cfg = config()?;
         cfg.server_version = version;
         let db = cfg.connect()?;

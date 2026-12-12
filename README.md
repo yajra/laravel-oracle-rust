@@ -156,7 +156,7 @@ Use `Rule::custom(oracle.unique("users", "email").ignore(id))` or `Rule::custom(
 
 ## Verification
 
-[CI](https://github.com/yajra/laravel-oracle-rust/actions/workflows/ci.yml) runs on pull requests and pushes to `main`. It verifies the packaged crate, tests the release planner and runs the live Oracle tests against a disposable Oracle Free database. The schema reset test has its own user. No database secrets are required.
+[CI](https://github.com/yajra/laravel-oracle-rust/actions/workflows/ci.yml) runs on pull requests and pushes to `main`. It verifies the packaged crate, tests the release planner and runs the live Oracle tests against disposable Oracle XE 21c and Oracle Free 26ai databases. Each job creates two test users and installs matching versions of Instant Client and the export tools. No database secrets are required.
 
 ```sh
 cargo fmt --all --check
@@ -168,14 +168,19 @@ cargo test --locked --no-default-features --features oci
 
 All tests run in Rust. [SQL fixtures](tests/reference.tsv) record connection descriptors, version-specific SQL, binds, schema DDL and PL/SQL calls from [Laravel OCI8 13.14.1](https://github.com/yajra/laravel-oci8/tree/f9fc97af7110faa20cee942ae3da9823b3a7ac15). [Live fixtures](tests/live.tsv) record ordered results, metadata, writes and rollback from the same version. The [original fixture generators](https://github.com/yajra/laravel-oracle-rust/tree/a5e131f8c1e6c165c044235f2f72944bca1e46d5/tests) are available in Git history. Running the tests requires neither PHP nor Composer.
 
-Only run live tests in a **disposable** Oracle schema. Use `DB_SERVER_VERSION=23ai`, empty table and schema prefixes and a user able to create tables, indexes, triggers, sequences, functions and procedures. The Oracle Text case requires Oracle Text and `CTXAPP`. The export case needs the original `exp` and `imp` executables. Both commands below use `DB_USERNAME` and `DB_PASSWORD`.
+Only run live tests in a **disposable** Oracle schema. Set `DB_SERVER_VERSION=21c` for XE 21c or `DB_SERVER_VERSION=23ai` for Free 26ai. Use empty table and schema prefixes and a user able to create tables, indexes, triggers, sequences, functions and procedures. The Oracle Text case requires Oracle Text and `CTXAPP`. The export case needs the original `exp` and `imp` executables. Both commands below use `DB_USERNAME` and `DB_PASSWORD`.
 
 ```sh
-OCI8_TEST=1 cargo test --locked --test oracle -- --include-ignored
+OCI8_TEST=1 cargo test --locked --test oracle -- --include-ignored --skip cross_schema::
 OCI8_TEST=1 cargo test --locked --test provider -- --include-ignored
 ```
 
-The [schema reset test](tests/schema_reset.rs) has a separate destructive scope. Set `OCI8_RESET_USER` and `OCI8_RESET_PASSWORD` for a **second empty disposable schema** with additional view and type creation privileges. It checks the login and refuses a nonempty schema. Run it with `OCI8_TEST=1 cargo test --locked --test schema_reset -- --ignored`.
+The [cross-schema tests](tests/oracle/cross_schema.rs) and [schema reset test](tests/schema_reset.rs) use two logins. Set `OCI8_RESET_USER` and `OCI8_RESET_PASSWORD` for a **second empty disposable schema** with additional view and type creation privileges. The cross-schema tests grant access to their own test objects. The reset test checks the login and refuses a nonempty schema before testing schema-wide removal.
+
+```sh
+OCI8_TEST=1 cargo test --locked --test oracle cross_schema:: -- --ignored
+OCI8_TEST=1 cargo test --locked --test schema_reset -- --ignored
+```
 
 ## Releases
 

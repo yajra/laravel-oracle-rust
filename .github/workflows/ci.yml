@@ -45,12 +45,24 @@ jobs:
         run: cargo package --locked
 
   oracle:
-    name: Oracle Free
+    name: Oracle ${{ matrix.database }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - database: Free 26ai
+            image: container-registry.oracle.com/database/free@sha256:481dbb4a1ea7cac6aadd354ff42b48fb7e4df955725158f237ad58c8fca1f458 # 23.26.1.0-lite
+            service: FREEPDB1
+            version: 23ai
+          - database: XE 21c
+            image: container-registry.oracle.com/database/express@sha256:dcf137aab02d5644aaf9299aae736e4429f9bfdf860676ff398a1458ab8d23f2 # 21.3.0-xe
+            service: XEPDB1
+            version: 21c
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     services:
       oracle:
-        image: container-registry.oracle.com/database/free@sha256:481dbb4a1ea7cac6aadd354ff42b48fb7e4df955725158f237ad58c8fca1f458 # 23.26.1.0-lite
+        image: ${{ matrix.image }}
         ports:
           - 127.0.0.1:1521:1521
         options: >-
@@ -59,12 +71,13 @@ jobs:
           --health-interval=10s
           --health-timeout=30s
           --health-retries=20
+          ${{ matrix.version == '21c' && '--health-cmd=/opt/oracle/checkDBStatus.sh' || '' }}
     env:
       OCI8_TEST: '1'
       DB_HOST: 127.0.0.1
       DB_PORT: '1521'
-      DB_SERVICE_NAME: FREEPDB1
-      DB_SERVER_VERSION: 23ai
+      DB_SERVICE_NAME: ${{ matrix.service }}
+      DB_SERVER_VERSION: ${{ matrix.version }}
       DB_USERNAME: ORACLE_CI
       OCI8_RESET_USER: ORACLE_RESET
     steps:
@@ -85,10 +98,10 @@ jobs:
           echo "DB_PASSWORD=$password" >> "$GITHUB_ENV"
           echo "OCI8_RESET_PASSWORD=$reset_password" >> "$GITHUB_ENV"
 
-          docker exec -i "$ORACLE_CONTAINER" sqlplus -L -s / as sysdba <<SQL
+          docker exec -i -u oracle "$ORACLE_CONTAINER" sqlplus -L -s / as sysdba <<SQL
           whenever oserror exit failure
           whenever sqlerror exit failure
-          alter session set container = FREEPDB1;
+          alter session set container = $DB_SERVICE_NAME;
           alter session set db_create_file_dest = '/opt/oracle/oradata';
           create tablespace ci_data datafile size 64M autoextend on next 16M maxsize 512M;
           create user $DB_USERNAME identified by "$password" default tablespace ci_data quota unlimited on ci_data;
