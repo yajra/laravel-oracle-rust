@@ -244,6 +244,10 @@ impl Connection {
         result
     }
 
+    pub fn transaction_level(&self) -> u32 {
+        self.depth.get()
+    }
+
     /// Outside a transaction, each successful write commits. Nested calls use Oracle savepoints.
     pub fn transaction<T>(&self, f: impl FnOnce(&Self) -> Result<T>) -> Result<T> {
         let depth = self.depth.get();

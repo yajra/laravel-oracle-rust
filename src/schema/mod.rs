@@ -5,6 +5,8 @@ mod inspection;
 #[cfg(feature = "oci")]
 mod live;
 #[cfg(feature = "oci")]
+mod maintenance;
+#[cfg(feature = "oci")]
 pub use inspection::{ColumnInfo, ForeignKeyInfo, Generation, IndexInfo};
 #[cfg(feature = "oci")]
 mod state;
