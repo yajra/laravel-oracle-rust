@@ -251,12 +251,28 @@ impl<D: AsRef<OracleConfig>> Query<'_, D> {
 
 impl Compiler<'_> {
     fn batch(&mut self, rows: &[Values], aliases: bool) -> String {
+        // Oracle assigns a type even to a NULL bind. A VARCHAR2 NULL in a numeric
+        // UNION ALL column causes ORA-01790, regardless of the first row's type.
+        let numeric: Vec<_> = (0..rows[0].len())
+            .map(|i| {
+                rows.iter().any(|row| {
+                    matches!(
+                        row[i].1,
+                        Value::Integer(_) | Value::Float(_) | Value::Bool(_)
+                    )
+                })
+            })
+            .collect();
         rows.iter()
             .map(|row| {
                 let params = row
                     .iter()
-                    .map(|(name, v)| {
-                        let placeholder = self.bind(v);
+                    .zip(&numeric)
+                    .map(|((name, v), numeric)| {
+                        let mut placeholder = self.bind(v);
+                        if *numeric && matches!(v, Value::Null) {
+                            placeholder = format!("cast({placeholder} as number)");
+                        }
                         if aliases {
                             format!("{placeholder} as {}", ident(name))
                         } else {

@@ -9,7 +9,6 @@ pub enum Error {
     Unsupported(&'static str),
     Decode(String),
     Database { code: i32, message: String },
-    Worker(String),
 }
 
 impl Error {
@@ -40,7 +39,6 @@ impl fmt::Display for Error {
             Self::Unsupported(msg) => f.write_str(msg),
             Self::Decode(msg) => write!(f, "Oracle row conversion failed: {msg}"),
             Self::Database { message, .. } => f.write_str(message),
-            Self::Worker(msg) => write!(f, "Oracle worker failed: {msg}"),
         }
     }
 }

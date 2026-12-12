@@ -273,3 +273,141 @@ fn functions_procedures_and_cursors() -> Result<()> {
     assert_eq!(rows, [1, 2, 3, 4]);
     Ok(())
 }
+
+#[test]
+#[ignore = "requires Oracle test credentials"]
+fn session_formats_and_precision() -> Result<()> {
+    let mut cfg = config()?;
+    cfg.session_vars = vec![(
+        "NLS_TIMESTAMP_FORMAT".into(),
+        "YYYY-MM-DD HH24:MI:SS.FF6".into(),
+    )];
+    let db = cfg.connect()?;
+    let sql =
+        "select date '2024-02-29' as d, timestamp '2024-02-29 23:59:58.123456' as t from dual";
+    let row = db.select::<Row>(sql, &[])?.remove(0);
+    assert_eq!(row.get::<String>("d")?, "2024-02-29 00:00:00");
+    assert_eq!(row.get::<String>("t")?, "2024-02-29 23:59:58.123456");
+    db.set_date_format("MM/DD/YYYY")?;
+    let row = db.select::<Row>(sql, &[])?.remove(0);
+    assert_eq!(row.get::<String>("d")?, "02/29/2024");
+    assert_eq!(row.get::<String>("t")?, "02/29/2024");
+    db.set_date_format("DD/MM/YYYY HH24:MI")?;
+    let row = db.select::<Row>(sql, &[])?.remove(0);
+    assert_eq!(row.get::<String>("d")?, "29/02/2024 00:00");
+    assert_eq!(row.get::<String>("t")?, "29/02/2024 23:59");
+    let zones = db.select::<(String, String)>(
+        "select timestamp '2024-02-29 12:11:10 -03:30', timestamp '2024-02-29 12:11:10 +05:45' from dual", &[])?;
+    assert_eq!(zones[0].0, "2024-02-29 12:11:10 -03:30");
+    assert_eq!(zones[0].1, "2024-02-29 12:11:10 +05:45");
+    cfg.skip_session_vars = true;
+    let db = cfg.connect()?;
+    let date = db.select::<(String, String)>(
+        "select date '2024-02-29', to_char(date '2024-02-29') from dual",
+        &[],
+    )?;
+    assert_eq!(date[0].0, date[0].1);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Oracle test credentials"]
+fn json_native_and_clob_paths() -> Result<()> {
+    use laravel_oracle::query::Op;
+    for version in [Version::V19c, Version::V23ai] {
+        let mut cfg = config()?;
+        cfg.server_version = version;
+        let db = cfg.connect()?;
+        let table = Table::new(&db, |t| {
+            t.id();
+            t.json("options");
+        })?;
+        let q = || db.table(&table.1);
+        let id = q().insert_get_id(
+            values!["options"=>r#"{"tags":["a","b"],"name":"first","active":false}"#],
+        )?;
+        assert_eq!(
+            q().filter(col("options->tags").json_contains(["a", "b"]))
+                .count()?,
+            1
+        );
+        assert_eq!(
+            q().filter(col("options->tags").json_length(Op::Eq, 2))
+                .count()?,
+            1
+        );
+        assert_eq!(
+            q().filter(col("options->name").json_contains_key())
+                .count()?,
+            1
+        );
+        q().filter(col("id").eq(id))
+            .update(values!["options->name"=>"after"])?;
+        q().filter(col("id").eq(id))
+            .update(values!["options->active"=>true])?;
+        assert_eq!(
+            q().value::<String>("options->name")?.as_deref(),
+            Some("after")
+        );
+        assert_eq!(
+            q().value::<String>("options->active")?.as_deref(),
+            Some("true")
+        );
+        let row = q().find::<Row>(id)?.unwrap();
+        assert!(row.get::<String>("options")?.contains("after"));
+        let aliased = db
+            .table(&format!("{} as t", table.1))
+            .select(["t.options as setting"])
+            .first::<Row>()?
+            .unwrap();
+        assert_eq!(
+            row.get::<String>("options")?,
+            aliased.get::<String>("setting")?
+        );
+        let serialized = db
+            .table(&format!("{} as t", table.1))
+            .select(["t.id"])
+            .add_json("t.options as setting")
+            .first::<Row>()?
+            .unwrap();
+        assert!(serialized.get::<String>("setting")?.contains("after"));
+        db.schema()
+            .add(&table.1, Column::new("new_value", Type::Integer).nullable())?;
+        assert_eq!(
+            q().find::<Row>(id)?
+                .unwrap()
+                .get::<Option<i64>>("new_value")?,
+            None
+        );
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Oracle test credentials"]
+fn batch_nulls_and_unicode_lob_updates() -> Result<()> {
+    let db = config()?.connect()?;
+    let table = Table::new(&db, |t| {
+        t.id();
+        t.integer("rank").nullable();
+        t.text("notes").nullable();
+        t.binary("data").nullable();
+    })?;
+    let q = || db.table(&table.1);
+    q().insert_many(&[values!["rank"=>Value::Null], values!["rank"=>2]])?;
+    assert_eq!(
+        q().order_by("id").pluck::<Option<i64>>("rank")?,
+        [None, Some(2)]
+    );
+    let text = "文🪴".repeat(20_000);
+    let bytes: Vec<u8> = (0..=255).cycle().take(150_000).collect();
+    q().filter(col("rank").eq(2))
+        .update(values!["notes"=>&text,"data"=>bytes.clone()])?;
+    let (note, binary) = q()
+        .select(["notes", "data"])
+        .filter(col("rank").eq(2))
+        .first::<(String, Vec<u8>)>()?
+        .unwrap();
+    assert!(text == note && binary == bytes);
+    Ok(())
+}

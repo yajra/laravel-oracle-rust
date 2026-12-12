@@ -8,7 +8,7 @@ use oracle::{
     sql_type::{OracleType, ToSql},
 };
 use std::{
-    cell::Cell,
+    cell::{Cell, RefCell},
     panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
 };
 
@@ -48,19 +48,29 @@ pub(crate) fn params(values: &[Value]) -> Vec<&dyn ToSql> {
     values.iter().map(|v| v as &dyn ToSql).collect()
 }
 
-pub(crate) fn decode_row(row: oracle::Row) -> Result<Row> {
-    let mut fields = Vec::with_capacity(row.column_info().len());
-    for (index, info) in row.column_info().iter().enumerate() {
-        let value = match info.oracle_type() {
-            OracleType::BLOB | OracleType::Raw(_) | OracleType::LongRaw => {
-                Value::from(row.get::<_, Option<Vec<u8>>>(index)?)
-            }
-            OracleType::Boolean => Value::from(row.get::<_, Option<bool>>(index)?),
-            _ => Value::from(row.get::<_, Option<String>>(index)?),
-        };
-        fields.push((info.name().to_owned(), value));
+impl Connection {
+    pub(crate) fn decode_row(&self, row: oracle::Row) -> Result<Row> {
+        let mut fields = Vec::with_capacity(row.column_info().len());
+        for (index, info) in row.column_info().iter().enumerate() {
+            let value = match info.oracle_type() {
+                OracleType::BLOB | OracleType::Raw(_) | OracleType::LongRaw => {
+                    Value::from(row.get::<_, Option<Vec<u8>>>(index)?)
+                }
+                kind @ (OracleType::Date
+                | OracleType::Timestamp(_)
+                | OracleType::TimestampTZ(_)
+                | OracleType::TimestampLTZ(_)) => {
+                    self.formats
+                        .borrow()
+                        .decode(&self.raw, kind, row.get(index)?)?
+                }
+                OracleType::Boolean => Value::from(row.get::<_, Option<bool>>(index)?),
+                _ => Value::from(row.get::<_, Option<String>>(index)?),
+            };
+            fields.push((info.name().to_owned(), value));
+        }
+        Ok(Row::new(fields))
     }
-    Ok(Row::new(fields))
 }
 
 /// A single session. Use `transaction` to group writes and `table` to build queries.
@@ -68,6 +78,8 @@ pub struct Connection {
     pub(crate) raw: oracle::Connection,
     config: OracleConfig,
     depth: Cell<u32>,
+    formats: RefCell<crate::temporal::Formats>,
+    pub(crate) json_columns: RefCell<crate::query::JsonColumns>,
 }
 
 impl AsRef<OracleConfig> for Connection {
@@ -85,11 +97,13 @@ impl OracleConfig {
         if let Some(dir) = std::env::var_os("OCI_LIB_DIR") {
             InitParams::new().oracle_client_lib_dir(dir)?.init()?;
         }
-        let mut connector = Connector::new(&self.username, &self.password, descriptor);
-        if self.external_auth {
-            connector = Connector::new("", "", self.descriptor()?);
-            connector.external_auth(true);
-        }
+        let (user, password) = if self.external_auth {
+            ("", "")
+        } else {
+            (self.username.as_str(), self.password.as_str())
+        };
+        let mut connector = Connector::new(user, password, descriptor);
+        connector.external_auth(self.external_auth);
         let raw = connector.connect()?;
         Connection::from_native(raw, self.clone())
     }
@@ -104,8 +118,10 @@ impl Connection {
         }
         Ok(Self {
             raw,
+            formats: RefCell::new(crate::temporal::Formats::new(&config)),
             config,
             depth: Cell::new(0),
+            json_columns: RefCell::default(),
         })
     }
     pub fn native(&self) -> &oracle::Connection {
@@ -125,6 +141,8 @@ impl Connection {
             .collect::<Vec<_>>();
         if let Some(sql) = session_sql(&vars)? {
             self.raw.execute(&sql, &[])?;
+            self.formats.borrow_mut().update(vars.iter());
+            self.clear_metadata_cache();
         }
         Ok(())
     }
@@ -172,7 +190,7 @@ impl Connection {
     pub fn select<T: FromRow>(&self, sql: &str, values: &[Value]) -> Result<Vec<T>> {
         self.raw
             .query(sql, &params(values))?
-            .map(|row| T::from_row(decode_row(row?)?))
+            .map(|row| T::from_row(self.decode_row(row?)?))
             .collect()
     }
 
@@ -184,12 +202,25 @@ impl Connection {
         mut f: impl FnMut(T) -> Result<()>,
     ) -> Result<()> {
         for row in self.raw.query(sql, &params(values))? {
-            f(T::from_row(decode_row(row?)?)?)?;
+            f(T::from_row(self.decode_row(row?)?)?)?;
         }
         Ok(())
     }
 
+    /// Clear cached JSON metadata after DDL on another session or through `native()`.
+    pub fn clear_metadata_cache(&self) {
+        self.json_columns.borrow_mut().clear();
+    }
+
     pub fn execute(&self, sql: &str, values: &[Value]) -> Result<u64> {
+        if let Some(verb) = sql.split_whitespace().next()
+            && matches!(
+                verb.to_ascii_lowercase().as_str(),
+                "create" | "alter" | "drop" | "rename" | "begin" | "declare"
+            )
+        {
+            self.clear_metadata_cache();
+        }
         self.write(|| {
             let mut stmt = self.raw.statement(sql).lob_locator().build()?;
             stmt.execute(&params(values))?;
@@ -260,13 +291,13 @@ impl Connection {
 
 impl Query<'_, Connection> {
     pub fn get<T: FromRow>(&self) -> Result<Vec<T>> {
-        let stmt = self.to_sql()?;
+        let stmt = self.retrieval_sql()?;
         let hidden = self.pagination_field();
         self.db
             .raw
             .query(&stmt.sql, &params(&stmt.bindings))?
             .map(|row| {
-                let mut row = decode_row(row?)?;
+                let mut row = self.db.decode_row(row?)?;
                 if let Some(name) = hidden {
                     row.strip_pagination(name);
                 }

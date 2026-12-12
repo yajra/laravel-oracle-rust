@@ -32,6 +32,7 @@ struct Joining {
 pub(super) struct Select {
     pub table: String,
     pub columns: Vec<String>,
+    pub(super) json_columns: Vec<String>,
     pub filters: Vec<Predicate>,
     pub distinct: bool,
     joins: Vec<Joining>,
@@ -51,6 +52,10 @@ impl Select {
             table: table.to_owned(),
             ..Self::default()
         }
+    }
+    #[cfg(feature = "oci")]
+    pub(super) fn simple_table(&self) -> bool {
+        self.from.is_none() && self.unions.is_empty() && !self.joined()
     }
     pub(super) fn joined(&self) -> bool {
         !self.joins.is_empty()
@@ -72,7 +77,14 @@ impl Select {
 
 impl<D: AsRef<OracleConfig>> Query<'_, D> {
     pub fn select(mut self, columns: impl IntoIterator<Item = impl Into<String>>) -> Self {
+        self.plan.json_columns.clear();
         self.plan.columns = columns.into_iter().map(Into::into).collect();
+        self
+    }
+    /// Append a JSON column as text, useful for joined and derived tables.
+    pub fn add_json(mut self, column: &str) -> Self {
+        self.plan.columns.push(column.to_owned());
+        self.plan.json_columns.push(alias(column).0.to_owned());
         self
     }
     pub fn distinct(mut self) -> Self {
@@ -283,6 +295,18 @@ impl Compiler<'_> {
             .map(|name| {
                 let (name, alias) = alias(name);
                 let mut field = self.column(name)?;
+                if q.json_columns.iter().any(|c| c == name) {
+                    if self.config.server_version < Version::V19c {
+                        return Err(Error::Unsupported(
+                            "JSON_SERIALIZE requires Oracle 19c or newer.",
+                        ));
+                    }
+                    let label = alias.unwrap_or_else(|| name.rsplit('.').next().unwrap_or(name));
+                    return Ok(format!(
+                        "json_serialize({field} returning clob) as {}",
+                        ident(label)
+                    ));
+                }
                 if let Some(alias) = alias {
                     field.push_str(&format!(" as {}", ident(alias)));
                 }

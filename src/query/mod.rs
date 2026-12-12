@@ -1,5 +1,9 @@
 //! Queries hold data until compiled. Identifiers are quoted and values are bound in SQL order.
 mod expression;
+#[cfg(feature = "oci")]
+mod metadata;
+#[cfg(feature = "oci")]
+pub(crate) use metadata::JsonColumns;
 mod select;
 mod write;
 

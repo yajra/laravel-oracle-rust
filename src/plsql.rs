@@ -63,6 +63,13 @@ impl Procedure {
         self
     }
 
+    /// Inspect input values and OUT declarations in positional order.
+    pub fn parameters(&self) -> impl Iterator<Item = (&str, &Value, Option<Output>)> {
+        self.args
+            .iter()
+            .map(|p| (p.name.as_str(), &p.value, p.output))
+    }
+
     pub fn to_sql(&self) -> Result<String> {
         let parts = self.name.split('.').collect::<Vec<_>>();
         if parts.len() > 3 {
@@ -100,7 +107,7 @@ impl Procedure {
 #[cfg(feature = "oci")]
 mod live {
     use super::*;
-    use crate::{Connection, Decode, FromRow, Row, Values, connection::decode_row};
+    use crate::{Connection, Decode, FromRow, Row, Values};
     use oracle::{
         SqlValue,
         sql_type::{OracleType, RefCursor, ToSql},
@@ -181,7 +188,7 @@ mod live {
                 if let Some(name) = &procedure.cursor {
                     let mut cursor: RefCursor = stmt.bind_value(name.as_str())?;
                     for row in cursor.query()? {
-                        rows.push(T::from_row(decode_row(row?)?)?);
+                        rows.push(T::from_row(self.decode_row(row?)?)?);
                     }
                 }
                 Ok((Row::new(fields), rows))
