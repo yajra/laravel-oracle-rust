@@ -909,3 +909,64 @@ fn session_changes_are_local_and_presence_checks_restore_original_settings() -> 
     assert_eq!(db.schema_name(), cfg.username);
     Ok(())
 }
+
+#[test]
+#[ignore = "requires Oracle test credentials"]
+fn application_models_refresh_defaults_and_rollback_failed_decoding() -> Result<()> {
+    use laravel_oracle::{FromRow, Model};
+    struct File {
+        id: i64,
+        name: String,
+        content: Vec<u8>,
+        revision: i64,
+    }
+    impl Model for File {
+        const TABLE: &'static str = "files";
+    }
+    impl FromRow for File {
+        fn from_row(row: Row) -> Result<Self> {
+            Ok(Self {
+                id: row.get("id")?,
+                name: row.get("name")?,
+                content: row.get("content")?,
+                revision: row.get("revision")?,
+            })
+        }
+    }
+    let mut cfg = config()?;
+    cfg.prefix = format!("doc{}_", std::process::id());
+    let db = cfg.connect()?;
+    db.schema().create(File::TABLE, |t| {
+        t.id();
+        t.string("name", 40).nullable();
+        t.binary("content");
+        t.integer("revision").default_value(1);
+    })?;
+    let _guard = Table(&db, File::TABLE.into());
+    let bytes = vec![12u8; 150_000];
+    let file = File::create(&db, values!["name"=>"first","content"=>bytes.clone()])?;
+    assert_eq!(file.revision, 1);
+    assert!(file.content == bytes);
+    assert!(File::create(&db, values!["content"=>vec![1u8]]).is_err());
+    assert_eq!(File::query(&db).count()?, 1);
+    assert!(
+        File::update(
+            &db,
+            file.id,
+            values!["name"=>Value::Null,"content"=>vec![50u8]]
+        )
+        .is_err()
+    );
+    let file = File::find(&cfg.connect()?, file.id)?.unwrap();
+    assert!(file.content == bytes);
+    assert_eq!(file.name, "first");
+    let updated =
+        File::update(&db, file.id, values!["content"=>vec![42u8],"revision"=>2])?.unwrap();
+    assert_eq!(updated.revision, 2);
+    assert_eq!(updated.content, [42]);
+    assert!(File::delete(&db, file.id)?);
+    assert!(!File::delete(&db, file.id)?);
+    assert!(File::update(&db, file.id, values!["name"=>"missing"])?.is_none());
+    assert!(File::delete(&db, Value::Null).is_err());
+    Ok(())
+}

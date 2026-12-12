@@ -1,6 +1,8 @@
 //! Give an application row type an Oracle table, key and optional named sequence.
 use crate::{Connection, Error, FromRow, Query, Result, Value, Values, col};
 
+/// Implement this and [`FromRow`] for an application-owned record.
+/// An explicit sequence is optional. Identity columns and Oracle triggers supply keys by default.
 pub trait Model: FromRow {
     const TABLE: &'static str;
     const KEY: &'static str = "id";
@@ -14,9 +16,14 @@ pub trait Model: FromRow {
         Self::query(db).filter(col(Self::KEY).eq(id)).first()
     }
 
+    fn sequence_name() -> String {
+        Self::SEQUENCE
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("{}_{}_seq", Self::TABLE, Self::KEY))
+    }
+
     fn next_value(db: &Connection) -> Result<i64> {
-        let default = format!("{}_{}_seq", Self::TABLE, Self::KEY);
-        db.sequence(Self::SEQUENCE.unwrap_or(&default)).next_value()
+        db.sequence(&Self::sequence_name()).next_value()
     }
 
     /// Hydrate the inserted row, including database defaults. Roll back if decoding fails.
@@ -39,6 +46,54 @@ pub trait Model: FromRow {
             };
             Self::find(db, key)?.ok_or_else(|| Error::Decode("inserted model was not found".into()))
         })
+    }
+
+    /// Update an existing key and return the reloaded row. A missing record returns None.
+    /// A decode failure rolls back the write, including any changed LOBs.
+    fn update(db: &Connection, id: impl Into<Value>, changes: Values) -> Result<Option<Self>> {
+        let id = id.into();
+        if matches!(id, Value::Null)
+            || changes.iter().any(|(name, _)| {
+                name.rsplit('.')
+                    .next()
+                    .is_some_and(|n| n.eq_ignore_ascii_case(Self::KEY))
+            })
+        {
+            return Err(Error::Invalid(
+                "model updates require a non-null, unchanged primary key".into(),
+            ));
+        }
+        if changes.is_empty() {
+            return Self::find(db, id);
+        }
+        db.transaction(|db| {
+            let changed = Self::query(db)
+                .filter(col(Self::KEY).eq(id.clone()))
+                .update(changes)?;
+            match changed {
+                0 => Ok(None),
+                1 => Self::find(db, id)?
+                    .map(Some)
+                    .ok_or_else(|| Error::Decode("updated model was not found".into())),
+                _ => Err(Error::Invalid("model key matches multiple rows".into())),
+            }
+        })
+    }
+
+    fn delete(db: &Connection, id: impl Into<Value>) -> Result<bool> {
+        let id = id.into();
+        if matches!(id, Value::Null) {
+            return Err(Error::Invalid(
+                "model deletes require a non-null primary key".into(),
+            ));
+        }
+        db.transaction(
+            |db| match Self::query(db).filter(col(Self::KEY).eq(id)).delete()? {
+                0 => Ok(false),
+                1 => Ok(true),
+                _ => Err(Error::Invalid("model key matches multiple rows".into())),
+            },
+        )
     }
 }
 
