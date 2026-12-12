@@ -1200,7 +1200,7 @@ fn plsql_text_outputs_support_large_out_and_in_out_buffers() -> Result<()> {
             "create procedure {routine}(
         message in out varchar2, payload out varchar2, missing out varchar2
     ) as begin
-        payload := rpad('X', 8192, 'Y');
+        payload := rpad('X', 20000, 'Y');
         message := message || payload;
         missing := null;
     end;"
@@ -1209,15 +1209,19 @@ fn plsql_text_outputs_support_large_out_and_in_out_buffers() -> Result<()> {
     )?;
     let result = db.call(
         &Procedure::new(&routine)
-            .in_out("message", "start-", Output::Text(10_000))
-            .out("payload", Output::Text(8192))
+            .in_out("message", "start-", Output::Text(24_000))
+            .out("payload", Output::Text(20_000))
             .out("missing", Output::Text(80)),
     );
     db.execute(&format!("drop procedure {routine}"), &[])?;
     let row = result?;
-    let expected = format!("X{}", "Y".repeat(8191));
-    assert_eq!(row.get::<String>("payload")?, expected);
-    assert_eq!(row.get::<String>("message")?, format!("start-{expected}"));
+    let expected = format!("X{}", "Y".repeat(19_999));
+    let payload = row.get::<String>("payload")?;
+    let message = row.get::<String>("message")?;
+    assert_eq!(payload.len(), 20_000);
+    assert_eq!(message.len(), 20_006);
+    assert!(payload == expected);
+    assert!(message == format!("start-{expected}"));
     assert_eq!(row.get::<Option<String>>("missing")?, None);
     Ok(())
 }
