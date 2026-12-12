@@ -60,13 +60,30 @@ async fn provider_reads_the_host_environment_and_allows_overrides() {
 }
 
 #[tokio::test]
+async fn missing_oracle_target_is_actionable_when_the_handler_connects() {
+    let app = application()
+        .with_envs([
+            ("DB_TNS", ""),
+            ("DB_HOST", "127.0.0.1"),
+            ("DB_SERVICE_NAME", ""),
+            ("DB_DATABASE", ""),
+        ])
+        .create();
+    let error = app
+        .scope(async || {
+            let db = laravel::container::resolve::<Oracle>().await.unwrap();
+            db.run(|_| Ok(())).await.unwrap_err().to_string()
+        })
+        .await;
+    for key in ["DB_SERVICE_NAME", "DB_DATABASE", "DB_TNS"] {
+        assert!(error.contains(key), "{error}");
+    }
+}
+
+#[tokio::test]
 #[ignore = "requires Oracle test credentials"]
 async fn handler_uses_real_oracle_session() {
-    let app = application()
-        .with_config(|config, _| {
-            config.set(OracleConfig::from_env().unwrap());
-        })
-        .create();
+    let app = application().create();
     app.get("/api/oracle")
         .await
         .assert_ok()

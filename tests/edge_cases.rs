@@ -21,6 +21,7 @@ fn environment_defaults_descriptors_and_redaction() -> Result<()> {
                 "DB_TNS" => "trusted_alias",
                 "DB_PASSWORD" => "secret",
                 "DB_USERNAME" => "example_user",
+                "OCI_LIB_DIR" => "/opt/instantclient",
                 "DB_EDITION" => "",
                 "DB_SERVER_VERSION" => "23.26.1",
                 "ORA_MAX_NAME_LEN" => "128",
@@ -33,6 +34,10 @@ fn environment_defaults_descriptors_and_redaction() -> Result<()> {
     assert!(cfg.edition.is_none());
     assert_eq!(cfg.max_name_len, 128);
     assert_eq!(cfg.server_version, Version::V23ai);
+    assert_eq!(
+        cfg.client_lib_dir.as_deref(),
+        Some(std::path::Path::new("/opt/instantclient"))
+    );
     for secret in ["trusted_alias", "example_user", "bad)host", "secret"] {
         assert!(!format!("{cfg:?}").contains(secret));
     }
@@ -52,6 +57,61 @@ fn environment_defaults_descriptors_and_redaction() -> Result<()> {
     };
     assert!(unsafe_host.descriptor().is_err());
     Ok(())
+}
+
+#[test]
+fn missing_or_invalid_connect_settings_name_the_relevant_key() -> Result<()> {
+    let mut cfg = OracleConfig {
+        host: "db".into(),
+        password: "private".into(),
+        ..Default::default()
+    };
+    let message = cfg.descriptor().unwrap_err().to_string();
+    for key in ["DB_SERVICE_NAME", "DB_DATABASE", "DB_TNS"] {
+        assert!(message.contains(key), "{message}");
+    }
+    assert!(!message.contains("private"));
+
+    cfg.database = "ORCL".into();
+    assert!(cfg.descriptor()?.contains("(SID = ORCL)"));
+    cfg.service_name = "FREEPDB1".into();
+    assert!(cfg.descriptor()?.contains("(SERVICE_NAME = FREEPDB1)"));
+    cfg.tns = "alias".into();
+    assert_eq!(cfg.descriptor()?, "alias");
+
+    cfg.tns.clear();
+    let check = |config: &OracleConfig, key: &str| {
+        let error = config.descriptor().unwrap_err().to_string();
+        assert!(error.contains(key), "{error}");
+        assert!(!error.contains("bad)name"));
+    };
+    cfg.service_name = "bad)name".into();
+    check(&cfg, "DB_SERVICE_NAME");
+    cfg.service_name.clear();
+    cfg.database = "bad)name".into();
+    check(&cfg, "DB_DATABASE");
+    cfg.database = "ORCL".into();
+    cfg.port = 0;
+    check(&cfg, "DB_PORT");
+    cfg.port = 1521;
+    cfg.protocol.clear();
+    check(&cfg, "protocol");
+    cfg.protocol = "TCP".into();
+    cfg.load_balance.clear();
+    check(&cfg, "DB_LOAD_BALANCE");
+    Ok(())
+}
+
+#[cfg(feature = "oci")]
+#[test]
+fn missing_credentials_are_reported_before_loading_oci() {
+    let mut cfg = OracleConfig {
+        tns: "example_alias".into(),
+        ..Default::default()
+    };
+    assert!(matches!(cfg.connect(), Err(Error::Config(msg)) if msg.contains("DB_USERNAME")));
+    cfg.username = "example_user".into();
+    assert!(matches!(cfg.connect(), Err(Error::Config(msg)) if msg.contains("DB_PASSWORD")));
 }
 
 #[test]

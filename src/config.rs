@@ -1,5 +1,5 @@
 use crate::{Error, Result};
-use std::{fmt, str::FromStr};
+use std::{fmt, path::PathBuf, str::FromStr};
 
 /// Feature levels are selected by DB_SERVER_VERSION, as in Laravel OCI8.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -88,6 +88,8 @@ pub struct OracleConfig {
     pub username: String,
     pub password: String,
     pub external_auth: bool,
+    /// Directory containing Oracle Client libraries, used on the first OCI initialization.
+    pub client_lib_dir: Option<PathBuf>,
     pub charset: String,
     pub prefix: String,
     pub prefix_schema: String,
@@ -129,6 +131,7 @@ impl Default for OracleConfig {
             username: String::new(),
             password: String::new(),
             external_auth: false,
+            client_lib_dir: None,
             charset: "AL32UTF8".into(),
             prefix: String::new(),
             prefix_schema: String::new(),
@@ -188,6 +191,9 @@ impl OracleConfig {
             retry_count => "DB_RETRY_COUNT", retry_delay => "DB_RETRY_DELAY",
             transport_connect_timeout => "DB_TRANSPORT_CONNECT_TIMEOUT", expire_time => "DB_EXPIRE_TIME",
         );
+        cfg.client_lib_dir = get("OCI_LIB_DIR")
+            .filter(|dir| !dir.is_empty())
+            .map(PathBuf::from);
         if let Some(value) = get("DB_EDITION") {
             cfg.edition = (!value.is_empty()).then_some(value);
         }
@@ -213,19 +219,34 @@ impl OracleConfig {
 
     /// Generate the connect descriptor. Oracle accepts explicit TNS aliases and Easy Connect strings too.
     pub fn descriptor(&self) -> Result<String> {
-        if !self.tns.is_empty() {
+        if !self.tns.trim().is_empty() {
             return Ok(self.tns.clone());
         }
-        let safe = |part: &str| !part.is_empty() && !part.contains(['(', ')', '=', '\0']);
-        let (key, service) = if self.service_name.is_empty() {
-            ("SID", self.database.as_str())
+        let safe = |part: &str| !part.trim().is_empty() && !part.contains(['(', ')', '=', '\0']);
+        let (key, service, setting) = if !self.service_name.trim().is_empty() {
+            (
+                "SERVICE_NAME",
+                self.service_name.as_str(),
+                "DB_SERVICE_NAME",
+            )
+        } else if !self.database.trim().is_empty() {
+            ("SID", self.database.as_str(), "DB_DATABASE")
         } else {
-            ("SERVICE_NAME", self.service_name.as_str())
-        };
-        if !safe(service) || !safe(&self.protocol) || !safe(&self.load_balance) || self.port == 0 {
             return Err(Error::Config(
-                "expected a valid service name or SID, protocol and port".into(),
+                "set DB_HOST with DB_SERVICE_NAME or DB_DATABASE (SID), or set DB_TNS".into(),
             ));
+        };
+        if !safe(service) {
+            return Err(Error::Config(format!("invalid {setting}")));
+        }
+        if !safe(&self.protocol) {
+            return Err(Error::Config("invalid Oracle Net protocol".into()));
+        }
+        if !safe(&self.load_balance) {
+            return Err(Error::Config("invalid DB_LOAD_BALANCE".into()));
+        }
+        if self.port == 0 {
+            return Err(Error::Config("invalid DB_PORT".into()));
         }
         let mut addresses = String::new();
         for host in self.host.split(',').map(str::trim) {

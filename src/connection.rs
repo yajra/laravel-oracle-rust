@@ -97,7 +97,16 @@ impl OracleConfig {
         if !self.charset.is_empty() && !self.charset.eq_ignore_ascii_case("AL32UTF8") {
             return Err(Error::Config("the native Rust driver uses AL32UTF8".into()));
         }
-        if let Some(dir) = std::env::var_os("OCI_LIB_DIR") {
+        if !self.external_auth && (self.username.trim().is_empty() || self.password.is_empty()) {
+            return Err(Error::Config(
+                "set DB_USERNAME and DB_PASSWORD for password authentication".into(),
+            ));
+        }
+        let client_dir = self
+            .client_lib_dir
+            .clone()
+            .or_else(|| std::env::var_os("OCI_LIB_DIR").map(Into::into));
+        if let Some(dir) = client_dir.filter(|dir| !dir.as_os_str().is_empty()) {
             InitParams::new().oracle_client_lib_dir(dir)?.init()?;
         }
         let (user, password) = if self.external_auth {
