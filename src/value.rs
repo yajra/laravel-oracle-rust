@@ -1,6 +1,6 @@
 use crate::{Error, Result};
 
-/// Values sent to Oracle. Fetched NUMBERs are lossless text, matching the PHP connector.
+/// Values sent to Oracle. Fetched NUMBERs use text to preserve their precision.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Value {
     Null,

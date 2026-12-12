@@ -27,6 +27,8 @@ The standalone OCI example reads process variables only. With the same connectio
 
 ## Use in another application
 
+For the published crate, run `cargo add laravel-oracle-rust` and import `laravel_oracle`.
+
 For sibling checkouts, add these entries to the application's `Cargo.toml`. An existing Laravel app can keep its own `laravel-rust` features.
 
 ```toml
@@ -108,7 +110,7 @@ fn add_job(db: &Connection, name: &str) -> Result<Vec<Row>> {
 
 Successful standalone writes commit automatically. A transaction commits on `Ok` and rolls back on an error or panic. Nested transactions use savepoints. Oracle DDL commits implicitly. Run schema changes outside DML transactions. Connection errors expose `code()`, `is_unique_constraint()` and `is_lost_connection()`. The crate never replays a write automatically.
 
-- Combine `col` predicates with `&`, `|` and `!`. The builder splits large IN lists, handles version-specific pagination and supports subqueries, joins, lateral joins, grouping, unions and row locks.
+- Combine `col` predicates with `&`, `|` and `!`. The builder orders joins so an `ON` clause can reference an alias declared later. Binds follow the final SQL order. Cyclic dependencies keep their original order. The builder splits large IN lists, handles version-specific pagination and supports subqueries, joins, lateral joins, grouping, unions and row locks.
 - Use `get::<Row>()`, `first::<T>()`, `find::<T>(id)`, `pluck::<T>("name")` or `cursor::<T>()`. Use `for_page(page, size)` for explicit pages. Inside a Laravel request, `paginate::<Row>(15)` uses the query string and returns Laravel's `Paginator`.
 - Rows expose lowercase labels. Oracle NUMBERs are read as text to retain precision. Decode explicitly with `row.get::<i64>("id")?` or `row.get::<Option<String>>("name")?`. A missing column is an error. SQL NULL becomes `None`.
 - Send a BLOB as `Vec<u8>`, a forced CLOB as `Value::Clob(text)` and SQL NULL as `Value::Null`. Large strings bind as CLOBs. Batch rows must use the same ordered keys.
@@ -166,9 +168,17 @@ cargo test --locked --no-default-features
 cargo test --locked --no-default-features --features oci
 ```
 
-All tests run in Rust. [SQL fixtures](tests/reference.tsv) record connection descriptors, version-specific SQL, binds, schema DDL and PL/SQL calls from [Laravel OCI8 13.14.1](https://github.com/yajra/laravel-oci8/tree/f9fc97af7110faa20cee942ae3da9823b3a7ac15). [Live fixtures](tests/live.tsv) record ordered results, metadata, writes and rollback from the same version. The [original fixture generators](https://github.com/yajra/laravel-oracle-rust/tree/a5e131f8c1e6c165c044235f2f72944bca1e46d5/tests) are available in Git history. Running the tests requires neither PHP nor Composer.
+The crate’s tests run in Rust. [SQL fixtures](tests/reference.tsv) record connection descriptors, version-specific SQL, binds, schema DDL and PL/SQL calls from [Laravel OCI8 13.14.1](https://github.com/yajra/laravel-oci8/tree/f9fc97af7110faa20cee942ae3da9823b3a7ac15). [Live fixtures](tests/live.tsv) record ordered results, metadata, writes and rollback from the same version. The [original fixture generators](https://github.com/yajra/laravel-oracle-rust/tree/a5e131f8c1e6c165c044235f2f72944bca1e46d5/tests) are available in Git history. The test suite needs no PHP or Composer installation.
 
-Only run live tests in a **disposable** Oracle schema. Set `DB_SERVER_VERSION=21c` for XE 21c or `DB_SERVER_VERSION=23ai` for Free 26ai. Use empty table and schema prefixes and a user able to create tables, indexes, triggers, sequences, functions and procedures. The Oracle Text case requires Oracle Text and `CTXAPP`. The export case needs the original `exp` and `imp` executables. Both commands below use `DB_USERNAME` and `DB_PASSWORD`.
+Each Rust test can cover several cases from the original suite. [Join ordering](tests/joins.rs), [query compilation](tests/query_grammar.rs) and [schema compilation](tests/schema_grammar.rs) run offline. The suite exercises the Rust provider and models directly. PHP-specific Eloquent, PDO mock and PHPStan tests have no direct Rust equivalent.
+
+For [read-only checks](tests/oracle/read_only.rs) on XE 21c or Free 26ai, use a login with `CREATE SESSION`. Export the connection settings in your shell, including `DB_SERVER_VERSION`, and leave both prefixes empty. The tests use inline data and `DUAL`.
+
+```sh
+OCI8_TEST=1 cargo test --locked --test oracle read_only:: -- --ignored
+```
+
+Run the full live suite only in a **disposable** Oracle schema. Set `DB_SERVER_VERSION=21c` for XE 21c or `DB_SERVER_VERSION=23ai` for Free 26ai. Use empty table and schema prefixes and a user able to create tables, indexes, triggers, sequences, functions and procedures. The Oracle Text case requires Oracle Text and `CTXAPP`. The export case needs the original `exp` and `imp` executables. Both commands below use `DB_USERNAME` and `DB_PASSWORD`.
 
 ```sh
 OCI8_TEST=1 cargo test --locked --test oracle -- --include-ignored --skip cross_schema::

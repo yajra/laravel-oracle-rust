@@ -76,7 +76,7 @@ pub(crate) fn session_sql(vars: &[(String, String)]) -> Result<Option<String>> {
 
 pub const DATE_FORMAT: &str = "YYYY-MM-DD HH24:MI:SS";
 
-/// Mirrors src/config/oracle.php. Explicit TNS takes precedence over host and service.
+/// Oracle connection and session settings. Explicit TNS takes precedence over host and service.
 #[derive(Clone)]
 pub struct OracleConfig {
     pub tns: String,
