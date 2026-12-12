@@ -52,6 +52,7 @@ pub enum RegexMode {
 enum Condition {
     Compare(Op, Value),
     CompareColumn(Op, Column),
+    CaseInsensitive(Value),
     Null(bool),
     NullSafe(Value),
     Between(Value, Value),
@@ -133,6 +134,10 @@ impl Column {
     }
     pub fn compare_column(self, op: Op, other: Column) -> Predicate {
         self.predicate(Condition::CompareColumn(op, other))
+    }
+    /// Case-insensitive equality, without LIKE wildcards.
+    pub fn eq_ignore_case(self, value: impl Into<Value>) -> Predicate {
+        self.predicate(Condition::CaseInsensitive(value.into()))
     }
     pub fn eq_column(self, other: Column) -> Predicate {
         self.compare_column(Op::Eq, other)
@@ -347,6 +352,7 @@ impl Compiler<'_> {
         let c = self.column(&p.name)?;
         Ok(match &p.condition {
             Compare(op, v) => format!("{c} {} {}", op.sql(), self.bind(v)),
+            CaseInsensitive(value) => format!("upper({c}) = upper({})", self.bind(value)),
             CompareColumn(op, other) => format!("{c} {} {}", op.sql(), self.column(&other.0)?),
             Null(neg) => format!("{c} is {}null", not(*neg)),
             NullSafe(v) => format!("DECODE({c}, {}, 1, 0) = 1", self.bind(v)),

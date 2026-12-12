@@ -21,3 +21,15 @@ pub use provider::{Oracle, OracleServiceProvider};
 mod plsql;
 pub mod schema;
 pub use plsql::{Output, Procedure};
+#[cfg(feature = "oci")]
+mod model;
+#[cfg(feature = "oci")]
+pub use model::Model;
+#[cfg(feature = "laravel")]
+mod auth;
+#[cfg(feature = "laravel")]
+mod validation;
+#[cfg(feature = "laravel")]
+pub use auth::OracleUsers;
+#[cfg(feature = "laravel")]
+pub use validation::PresenceRule;
