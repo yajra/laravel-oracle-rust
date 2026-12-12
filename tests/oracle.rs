@@ -477,6 +477,41 @@ fn json_native_and_clob_paths() -> Result<()> {
             .first::<Row>()?
             .unwrap();
         assert!(serialized.get::<String>("setting")?.contains("after"));
+        assert_eq!(q().filter(col("options->active").eq(true)).count()?, 1);
+        assert_eq!(q().filter(col("options->active").eq(false)).count()?, 0);
+        q().filter(col("id").eq(id))
+            .update(values!["options->tags" => Value::Json(r#"["c","d","e"]"#.into())])?;
+        assert_eq!(
+            q().filter(col("options->tags").json_length(Op::Eq, 3))
+                .count()?,
+            1
+        );
+        q().filter(col("id").eq(id))
+            .update(values!["options->tags[1]" => "updated"])?;
+        assert_eq!(
+            q().value::<String>("options->tags[1]")?.as_deref(),
+            Some("updated")
+        );
+        q().filter(col("id").eq(id))
+            .update(values!["options->settings" => Value::Json(r#"{"color":"red"}"#.into())])?;
+        q().filter(col("id").eq(id))
+            .update(values!["options->settings->color" => "blue"])?;
+        assert_eq!(
+            q().value::<String>("options->settings->color")?.as_deref(),
+            Some("blue")
+        );
+        q().filter(col("id").eq(id))
+            .update(values!["options->settings->color" => Value::Null])?;
+        assert_eq!(
+            q().filter(col("options->settings->color").is_null())
+                .count()?,
+            1
+        );
+        assert_eq!(
+            q().filter(col("options->settings->color").json_contains_key())
+                .count()?,
+            1
+        );
         db.schema()
             .add(&table.1, Column::new("new_value", Type::Integer).nullable())?;
         assert_eq!(
@@ -1087,5 +1122,38 @@ fn identity_steps_current_defaults_and_empty_inserts() -> Result<()> {
             assert_eq!(query.clone().filter(col(name).is_null()).count()?, 0);
         }
     }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a disposable Oracle schema with CREATE PROCEDURE"]
+fn plsql_text_outputs_support_large_out_and_in_out_buffers() -> Result<()> {
+    use laravel_oracle::{Output, Procedure};
+    let db = config()?.connect()?;
+    let routine = unique_name("large_text");
+    db.execute(
+        &format!(
+            "create procedure {routine}(
+        message in out varchar2, payload out varchar2, missing out varchar2
+    ) as begin
+        payload := rpad('X', 8192, 'Y');
+        message := message || payload;
+        missing := null;
+    end;"
+        ),
+        &[],
+    )?;
+    let result = db.call(
+        &Procedure::new(&routine)
+            .in_out("message", "start-", Output::Text(10_000))
+            .out("payload", Output::Text(8192))
+            .out("missing", Output::Text(80)),
+    );
+    db.execute(&format!("drop procedure {routine}"), &[])?;
+    let row = result?;
+    let expected = format!("X{}", "Y".repeat(8191));
+    assert_eq!(row.get::<String>("payload")?, expected);
+    assert_eq!(row.get::<String>("message")?, format!("start-{expected}"));
+    assert_eq!(row.get::<Option<String>>("missing")?, None);
     Ok(())
 }
