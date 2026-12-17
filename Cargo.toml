@@ -17,7 +17,7 @@ oci = ["dep:oracle"]
 laravel = ["oci", "dep:laravel"]
 
 [dependencies]
-laravel = { package = "laravel-rust", version = "0.3.0", default-features = false, optional = true }
+laravel = { package = "laravel-rust", version = "0.4.0", default-features = false, optional = true }
 oracle = { version = "0.6.3", optional = true }
 serde = { version = "1", features = ["derive"] }
 
