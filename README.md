@@ -1,6 +1,6 @@
 # Oracle for Laravel in Rust
 
-`laravel-oracle-rust` is a native Rust port of [Laravel OCI8 13.14.1](https://github.com/yajra/laravel-oci8/tree/f9fc97af7110faa20cee942ae3da9823b3a7ac15). It provides Oracle connections, queries, schema changes, stored routines, model persistence, authentication and validation. Applications import the library as `laravel_oracle`.
+`laravel-oracle-rust` is a native Rust port of [Laravel OCI8 13.17.1](https://github.com/yajra/laravel-oci8/tree/6312651883e6203bf572981cc9458bc350185db4). It provides Oracle connections, queries, schema changes, stored routines, model persistence, authentication and validation. Applications import the library as `laravel_oracle`.
 
 Register the Oracle [service provider](https://github.com/laravel/rust-framework/blob/v0.4.0/docs/packages.md) and inject `Oracle`. Laravel for Rust 0.4 has a [fixed set of database drivers](https://github.com/laravel/rust-framework/blob/v0.4.0/crates/database/src/db.rs#L99-L108). Setting `DB_CONNECTION=oracle` cannot switch Laravel's built-in `laravel::db`, models, database-backed cache, queue or migration commands to Oracle. Those facilities continue to use their own supported driver.
 
@@ -93,6 +93,7 @@ The provider reads Laravel's environment, including its loaded `.env`. The stand
 | `OCI_LIB_DIR` | The client library directory is used when OCI is first initialized in the process. |
 | `DB_PREFIX`, `DB_SCHEMA_PREFIX`, `ORA_MAX_NAME_LEN` | Table prefix, schema qualification and generated object name limit. The limit defaults to 30 bytes. |
 | `DB_SERVER_VERSION` | SQL compatibility defaults to `11g`. The other feature levels are `12c`, `12cR2`, `19c`, `21c` and `23ai`. Configure the server you target. |
+| `DB_BLOB_AS_STREAM` | Defaults to false. Enable it to read non-null BLOBs as `BlobStream` values. |
 | `DB_EDITION` | Defaults to `ora$base`. An empty value omits the edition. |
 | `DB_CONNECT_TIMEOUT`, `DB_LOAD_BALANCE`, `DB_RETRY_COUNT`, `DB_RETRY_DELAY`, `DB_TRANSPORT_CONNECT_TIMEOUT`, `DB_EXPIRE_TIME` | Oracle Net descriptor options depend on the configured server version. |
 
@@ -121,8 +122,9 @@ Successful standalone writes commit automatically. A transaction commits on `Ok`
 - Use `get::<Row>()`, `first::<T>()`, `find::<T>(id)`, `pluck::<T>("name")` or `cursor::<T>()`. Use `for_page(page, size)` for explicit pages. Inside a Laravel request, `paginate::<Row>(15)` uses the query string and returns Laravel's `Paginator`.
 - Rows expose lowercase labels. Oracle NUMBERs are read as text to retain precision. Decode explicitly with `row.get::<i64>("id")?` or `row.get::<Option<String>>("name")?`. A missing column is an error. SQL NULL becomes `None`.
 - Send a BLOB as `Vec<u8>`, a forced CLOB as `Value::Clob(text)` and SQL NULL as `Value::Null`. Large strings bind as CLOBs. Batch rows must use the same ordered keys.
+- For large BLOBs, pass `BlobStream::new(reader)?` in `values!`. This copies from the reader’s current offset. When `DB_BLOB_AS_STREAM=true`, use `row.get::<Option<BlobStream>>("payload")?` for nullable BLOBs. Streams implement `Read` and `Seek`. Each uses an anonymous temporary file so it can outlive the cursor and cross Laravel worker threads. Allow temporary disk space for each open stream. The last clone releases the file.
 - Use `options->tags[0]` for a JSON path. JSON predicates require 12c or later. Path updates use `JSON_TRANSFORM` and require a supporting server patch level. Set one path per underlying column per update. Use `Value::Json` for a serialized object or array.
-- Native JSON is serialized as text on simple table reads in 21c and later. For joins or derived queries, use `.select(["u.id"]).add_json("u.options as settings")`. For raw SQL or PL/SQL cursors, project `json_serialize(options returning clob) as options`. Use `clear_metadata_cache()` after DDL issued on another session.
+- Simple table reads return native JSON (21c+) and VECTOR (23ai+) as text, including when fetching all columns or reloading a model. For joins or derived queries, use `.add_json("u.options as settings")` or `.add_vector("d.embedding as features")`. For raw SQL or PL/SQL cursors, project `json_serialize(options returning clob) as options` or `vector_serialize(embedding returning clob) as embedding`. Use `clear_metadata_cache()` after DDL issued on another session.
 - Use `insert_many`, `upsert`, `insert_using` and `update_from` for bulk or joined writes. In a joined update, `update_from(&[("budget", col("rates.amount").into())])` copies a source column.
 
 ## Schema and routines
@@ -141,6 +143,13 @@ fn migrate(db: &Connection) -> Result<()> {
 ```
 
 `id()` uses an identity column on 12c and later. The 11g path uses a sequence and trigger. Both support `t.id().starting_value(100).increment_by(10)`. The `timestamps()` helper creates nullable `timestamp(0)` columns. Use `Type::Timestamp(Some(6))` for microseconds. `schema().table` adds columns and keys. `columns`, `indexes` and `foreign_keys` return typed metadata. Inspect [the schema module](src/schema) for comments, virtual and invisible columns, Oracle Text indexes, sequence options and constraint handling.
+
+### Spatial, vector and Oracle Text indexes
+
+- `t.geography("location")` uses SRID 4326. Use `t.geometry("point", 0)` for Cartesian coordinates or pass a specific SRID. Create `t.spatial_index("location")` as the owner. A later index preserves existing bounds and SRID. Successful table and column drops clean up the owner's spatial metadata.
+- On Oracle 23ai or newer, use `t.vector("embedding", Some(3))` for a fixed dimension or pass `None` for variable dimensions. Create an IVF index with `t.vector_index("embedding")`. Both spatial and vector indexes can be named with `.name("my_index")` and removed with `schema.drop_index("my_index")`.
+- For cosine search, use `db.table("docs").select(["id"]).select_vector_distance("embedding", &v, "distance").where_vector_similar_to("embedding", &v, 0.9)`. Similarity filters order nearest first. For independent filtering and ordering, use `where_vector_distance_less_than` and `order_by_vector_distance`.
+- Multi-column Oracle Text indexes use the same 30-byte preference names as PHP. Foreign key actions `OnDelete::Restrict` and `OnDelete::NoAction` both use Oracle's default behavior.
 
 Schema-wide operations affect the entire login schema. `drop_all_tables` purges application tables and drops user sequences. `drop_all_views` and `drop_all_types` are separate. These operations require the login's own unprefixed schema. `without_foreign_key_constraints` attempts to restore the original enabled constraints even if the closure fails.
 

@@ -61,6 +61,7 @@ enum Condition {
     Regex(String, RegexMode, bool),
     Date(DatePart, Op, Value),
     Text(String),
+    VectorDistance(Vec<f64>, f64),
     JsonKey,
     JsonLength(Op, Value),
     JsonContains(Vec<Value>),
@@ -228,6 +229,10 @@ impl Column {
     pub fn full_text(self, search: impl Into<String>) -> Predicate {
         self.predicate(Condition::Text(search.into()))
     }
+    /// Compare cosine distance with an inclusive upper bound.
+    pub fn vector_distance_less_than(self, vector: &[f64], distance: f64) -> Predicate {
+        self.predicate(Condition::VectorDistance(vector.to_vec(), distance))
+    }
     pub fn json_contains_key(self) -> Predicate {
         self.predicate(Condition::JsonKey)
     }
@@ -250,6 +255,7 @@ impl Column {
 #[derive(Clone, Debug)]
 pub enum Order {
     By(Column, bool),
+    VectorDistance(Column, Vec<f64>),
     Random,
 }
 impl From<&str> for Order {
@@ -372,6 +378,29 @@ impl Compiler<'_> {
             sql.push_str(&ident(last));
         }
         Ok(sql)
+    }
+
+    pub(super) fn vector_distance(&mut self, field: &str, vector: &[f64]) -> Result<String> {
+        if self.config.server_version < Version::V23ai {
+            return Err(Error::Unsupported(
+                "Vector distance requires Oracle 23ai or newer.",
+            ));
+        }
+        if vector.is_empty() || vector.iter().any(|n| !n.is_finite()) {
+            return Err(Error::Invalid(
+                "expected a nonempty vector of finite numbers".into(),
+            ));
+        }
+        // Finite Rust decimal numbers form a JSON array. Bind the entire vector once.
+        let numbers = vector
+            .iter()
+            .map(f64::to_string)
+            .collect::<Vec<_>>()
+            .join(",");
+        let bind = self.bind(&Value::Text(format!("[{numbers}]")));
+        Ok(format!(
+            "vector_distance({field}, to_vector({bind}), cosine)"
+        ))
     }
 
     pub(super) fn predicate(&mut self, p: &Predicate) -> Result<String> {
@@ -497,6 +526,16 @@ impl Compiler<'_> {
                         format!("{part:?}").to_ascii_lowercase()
                     ),
                 }
+            }
+            VectorDistance(vector, distance) => {
+                if !distance.is_finite() {
+                    return Err(Error::Invalid("expected a finite distance".into()));
+                }
+                format!(
+                    "{} <= {}",
+                    self.vector_distance(&c, vector)?,
+                    self.bind(&Value::Float(*distance))
+                )
             }
             Text(term) => {
                 self.label += 1;

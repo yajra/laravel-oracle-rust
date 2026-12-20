@@ -318,7 +318,7 @@ impl<D: AsRef<OracleConfig>> Query<'_, D> {
             let mut sub = self.plan.clone();
             // An outer view interprets ROWID as its own pseudocolumn unless we alias it.
             sub.columns = vec![format!("{}.rowid as laravel_rowid", sub.target_reference())];
-            sub.json_columns.clear();
+            sub.serialize.clear();
             Ok(format!(" where rowid in ({})", c.select(&sub)?))
         } else {
             c.conditions(&self.plan.filters, "where")
@@ -366,6 +366,8 @@ impl Compiler<'_> {
                 rows.iter().find_map(|row| match &row[i].1 {
                     Value::Integer(_) | Value::Float(_) | Value::Bool(_) => Some(Kind::Number),
                     Value::Bytes(_) => Some(Kind::Blob),
+                    #[cfg(feature = "oci")]
+                    Value::Blob(_) => Some(Kind::Blob),
                     Value::Clob(_) => Some(Kind::Clob),
                     Value::Text(s) | Value::Json(s) if s.len() >= CLOB_THRESHOLD => {
                         Some(Kind::Clob)

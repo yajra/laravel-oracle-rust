@@ -13,13 +13,15 @@ name = "laravel_oracle"
 
 [features]
 default = ["laravel"]
-oci = ["dep:oracle"]
+oci = ["dep:oracle", "dep:tempfile"]
 laravel = ["oci", "dep:laravel"]
 
 [dependencies]
+crc32fast = "1"
 laravel = { package = "laravel-rust", version = "0.4.0", default-features = false, optional = true }
 oracle = { version = "0.6.3", optional = true }
 serde = { version = "1", features = ["derive"] }
+tempfile = { version = "3", optional = true }
 
 [dev-dependencies]
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }

@@ -285,3 +285,70 @@ fn identity_options_and_legacy_sequences_share_the_configured_increment() -> Res
     }
     Ok(())
 }
+
+#[test]
+fn spatial_metadata_and_indexes_use_the_writer_schema_and_qualified_view() -> Result<()> {
+    let mut db = config(Version::V11g);
+    db.prefix = "p_".into();
+    let mut places = Blueprint::new("places");
+    places.geography("location");
+    places.spatial_index("location").name("geo_idx");
+    let sql = places.to_sql(&db)?;
+    assert_eq!(sql.len(), 2);
+    assert!(sql[0].contains("mdsys.sdo_geometry"));
+    assert!(sql[1].contains("sys_context('USERENV','CURRENT_SCHEMA') = user"));
+    assert!(sql[1].contains("delete from mdsys.user_sdo_geom_metadata where table_name = 'P_PLACES' and column_name = 'LOCATION'"));
+    assert!(sql[1].contains("srid = 4326"));
+    assert!(sql[1].contains("indextype is mdsys.spatial_index'"));
+    db.server_version = Version::V12cR2;
+    let mut later = Blueprint::new("other.places");
+    later.spatial_index("location");
+    let sql = later.alter_sql(&db)?;
+    assert!(sql[0].contains("if 'OTHER' = user"));
+    assert!(sql[0].contains("raise_application_error"));
+    assert!(sql[0].contains("where not exists (select 1 from mdsys.user_sdo_geom_metadata"));
+    assert!(sql[0].contains("mdsys.spatial_index_v2"));
+    assert!(!sql[0].contains("delete from"));
+    Ok(())
+}
+
+#[test]
+fn vector_ddl_requires_23ai() -> Result<()> {
+    let mut docs = Blueprint::new("docs");
+    docs.vector("embedding", Some(3));
+    docs.vector("flexible", None);
+    let mut index = Blueprint::new("docs");
+    index.vector_index("embedding").name("v_idx");
+    assert!(docs.to_sql(&config(Version::V21c)).is_err());
+    assert!(index.alter_sql(&config(Version::V21c)).is_err());
+    let db = config(Version::V23ai);
+    let sql = docs.to_sql(&db)?;
+    assert!(sql[0].contains("vector(3)"));
+    assert!(sql[0].contains("\"FLEXIBLE\" vector "));
+    assert_eq!(
+        index.alter_sql(&db)?,
+        [
+            r#"create vector index "V_IDX" on "DOCS" ( "EMBEDDING" ) organization neighbor partitions distance cosine"#
+        ]
+    );
+    Ok(())
+}
+
+#[test]
+fn text_preference_names_and_foreign_keys_match_php() -> Result<()> {
+    for action in [OnDelete::Restrict, OnDelete::NoAction] {
+        let mut b = Blueprint::new("articles");
+        b.integer("user_id");
+        b.foreign(&["user_id"], "users", &["id"]).on_delete(action);
+        b.full_text(&["subject", "body"])
+            .name("article_subject_body_ft");
+        let sql = b.to_sql(&config(Version::V11g))?;
+        assert!(!sql[0].contains("on delete"));
+        assert!(
+            sql[1..]
+                .iter()
+                .all(|s| s.contains("article_su_b7f3fa50_preference"))
+        );
+    }
+    Ok(())
+}

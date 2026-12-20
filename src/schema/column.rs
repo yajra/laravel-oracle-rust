@@ -28,6 +28,10 @@ pub enum Type {
     IpAddress,
     MacAddress,
     Json,
+    /// SRID zero denotes an unreferenced Cartesian coordinate system.
+    Geometry(u32),
+    /// None accepts vectors of different dimensions.
+    Vector(Option<u16>),
     Enum(Vec<String>),
     Raw(String),
 }
@@ -50,6 +54,14 @@ impl Type {
             Self::Nvarchar2(n) if *n > 0 => return Ok(format!("nvarchar2({n})")),
             Self::Text => "clob",
             Self::Binary => "blob",
+            Self::Geometry(_) => "mdsys.sdo_geometry",
+            Self::Vector(_) if version < Version::V23ai => {
+                return Err(Error::Unsupported(
+                    "Vector columns require Oracle 23ai or newer.",
+                ));
+            }
+            Self::Vector(None) => "vector",
+            Self::Vector(Some(n)) if *n > 0 => return Ok(format!("vector({n})")),
             Self::Date | Self::DateTime | Self::Time => "date",
             Self::Timestamp(p) | Self::TimestampTz(p) if p.is_none_or(|p| p <= 9) => {
                 let precision = p.map(|n| format!("({n})")).unwrap_or_default();

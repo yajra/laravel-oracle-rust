@@ -88,6 +88,8 @@ pub struct OracleConfig {
     pub username: String,
     pub password: String,
     pub external_auth: bool,
+    /// Fetch BLOBs as seekable streams instead of byte vectors.
+    pub blob_as_stream: bool,
     /// Directory containing Oracle Client libraries, used on the first OCI initialization.
     pub client_lib_dir: Option<PathBuf>,
     pub charset: String,
@@ -131,6 +133,7 @@ impl Default for OracleConfig {
             username: String::new(),
             password: String::new(),
             external_auth: false,
+            blob_as_stream: false,
             client_lib_dir: None,
             charset: "AL32UTF8".into(),
             prefix: String::new(),
@@ -196,6 +199,13 @@ impl OracleConfig {
             .map(PathBuf::from);
         if let Some(value) = get("DB_EDITION") {
             cfg.edition = (!value.is_empty()).then_some(value);
+        }
+        if let Some(value) = get("DB_BLOB_AS_STREAM") {
+            cfg.blob_as_stream = match value.trim().to_ascii_lowercase().as_str() {
+                "1" | "true" => true,
+                "0" | "false" | "" => false,
+                _ => return Err(Error::Config("DB_BLOB_AS_STREAM must be a boolean".into())),
+            };
         }
         if let Some(value) = get("DB_SERVER_VERSION") {
             cfg.server_version = value.parse()?;

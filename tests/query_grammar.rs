@@ -209,3 +209,106 @@ fn truncate_cascade_is_available_from_12c() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn vector_projection_preserves_labels_and_resets_with_select() -> Result<()> {
+    let db = OracleConfig {
+        server_version: Version::V23ai,
+        ..Default::default()
+    };
+    let docs = db
+        .table("docs as d")
+        .select(["d.id"])
+        .add_vector("d.embedding as features")
+        .add_json("d.metadata");
+    let sql = docs.to_sql()?.sql;
+    assert!(sql.contains(r#"vector_serialize("D"."EMBEDDING" returning clob) as "FEATURES""#));
+    assert!(sql.contains(r#"json_serialize("D"."METADATA" returning clob) as "METADATA""#));
+    assert!(
+        !docs
+            .select(["d.embedding"])
+            .to_sql()?
+            .sql
+            .contains("serialize")
+    );
+    assert!(
+        OracleConfig::default()
+            .table("docs")
+            .add_vector("embedding")
+            .to_sql()
+            .is_err()
+    );
+    Ok(())
+}
+
+#[test]
+fn vector_binds_follow_sql_order_and_respect_version() -> Result<()> {
+    let db = OracleConfig {
+        server_version: Version::V23ai,
+        ..Default::default()
+    };
+    let vector = &[1., 2., 3.];
+    let query = db
+        .table("docs")
+        .select(["id"])
+        .select_vector_distance("embedding", vector, "distance")
+        .filter(col("id").gt(0))
+        .where_vector_similar_to("embedding", vector, 0.75);
+    let stmt = query.to_sql()?;
+    assert_eq!(
+        stmt.sql,
+        r#"select "ID", vector_distance("EMBEDDING", to_vector(:1), cosine) as "DISTANCE" from "DOCS" where "ID" > :2 and vector_distance("EMBEDDING", to_vector(:3), cosine) <= :4 order by vector_distance("EMBEDDING", to_vector(:5), cosine) asc"#
+    );
+    let json = Value::from("[1,2,3]");
+    assert_eq!(
+        stmt.bindings,
+        [
+            json.clone(),
+            0.into(),
+            json.clone(),
+            0.25.into(),
+            json.clone()
+        ]
+    );
+    assert_eq!(query.count_sql()?.bindings, [0.into(), json, 0.25.into()]);
+    assert!(
+        OracleConfig::default()
+            .table("docs")
+            .order_by_vector_distance("e", vector)
+            .to_sql()
+            .is_err()
+    );
+    for v in [&[][..], &[f64::INFINITY], &[f64::NAN]] {
+        assert!(
+            db.table("docs")
+                .select_vector_distance("e", v, "d")
+                .to_sql()
+                .is_err()
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn nullable_blob_batches_type_only_the_matching_null() -> Result<()> {
+    let db = OracleConfig::default();
+    let files = db.table("files");
+    let mut rows = [
+        values!["id"=>1, "data"=>Value::Null, "name"=>Value::Null],
+        values!["id"=>2, "data"=>vec![0u8,255], "name"=>"file"],
+    ];
+    for position in [2, 5] {
+        let sql = files.insert_sql(&rows)?;
+        let merge = files.upsert_sql(&rows, &["id"], &["data"])?;
+        for stmt in [sql, merge] {
+            assert_eq!(stmt.bindings[position - 1], Value::Null);
+            assert_eq!(stmt.sql.matches("to_blob(").count(), 1);
+            assert!(
+                stmt.sql
+                    .contains(&format!("to_blob(hextoraw(:{position}))"))
+            );
+        }
+        rows.reverse();
+    }
+    Ok(())
+}
