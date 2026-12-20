@@ -12,6 +12,7 @@ fn environment_defaults_descriptors_and_redaction() -> Result<()> {
     assert_eq!(defaults.port, 1521);
     assert_eq!(defaults.server_version, Version::V11g);
     assert_eq!(defaults.max_name_len, 30);
+    assert!(!defaults.blob_as_stream);
     assert_eq!(defaults.date_format(), "YYYY-MM-DD HH24:MI:SS");
     assert!(defaults.descriptor().is_err());
     let cfg = OracleConfig::from_lookup(|key| {
@@ -23,6 +24,7 @@ fn environment_defaults_descriptors_and_redaction() -> Result<()> {
                 "DB_USERNAME" => "example_user",
                 "OCI_LIB_DIR" => "/opt/instantclient",
                 "DB_EDITION" => "",
+                "DB_BLOB_AS_STREAM" => "true",
                 "DB_SERVER_VERSION" => "23.26.1",
                 "ORA_MAX_NAME_LEN" => "128",
                 _ => return None,
@@ -32,6 +34,7 @@ fn environment_defaults_descriptors_and_redaction() -> Result<()> {
     })?;
     assert_eq!(cfg.descriptor()?, "trusted_alias");
     assert!(cfg.edition.is_none());
+    assert!(cfg.blob_as_stream);
     assert_eq!(cfg.max_name_len, 128);
     assert_eq!(cfg.server_version, Version::V23ai);
     assert_eq!(
@@ -47,6 +50,7 @@ fn environment_defaults_descriptors_and_redaction() -> Result<()> {
         ("ORA_MAX_NAME_LEN", "129"),
         ("ORA_MAX_NAME_LEN", "0"),
         ("DB_SERVER_VERSION", "bad"),
+        ("DB_BLOB_AS_STREAM", "bad"),
     ] {
         assert!(OracleConfig::from_lookup(|k| (k == key).then(|| value.into())).is_err());
     }
@@ -56,6 +60,29 @@ fn environment_defaults_descriptors_and_redaction() -> Result<()> {
         ..Default::default()
     };
     assert!(unsafe_host.descriptor().is_err());
+    Ok(())
+}
+
+#[cfg(feature = "oci")]
+#[test]
+fn blob_streams_start_at_the_source_offset_and_clone_independently() -> Result<()> {
+    use laravel_oracle::BlobStream;
+    use std::io::{Cursor, Read, Seek, SeekFrom};
+
+    let mut source = Cursor::new(b"prefix-data");
+    source.set_position(7);
+    let mut original = BlobStream::new(source)?;
+    assert_eq!(format!("{original:?}"), "[LOB]");
+    original.seek(SeekFrom::Start(1)).unwrap();
+    let mut copy = original.clone();
+    let mut tail = String::new();
+    copy.read_to_string(&mut tail).unwrap();
+    assert_eq!(tail, "ata");
+    assert_eq!(original.stream_position().unwrap(), 1);
+    original.rewind().unwrap();
+    let mut full = String::new();
+    original.read_to_string(&mut full).unwrap();
+    assert_eq!(full, "data");
     Ok(())
 }
 

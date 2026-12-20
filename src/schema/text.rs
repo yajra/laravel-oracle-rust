@@ -1,7 +1,7 @@
 //! Inspect Oracle Text indexes before dropping their tables. An index keeps a copy
 //! of the datastore settings, while the named preference outlives the index.
-use super::{Schema, live::owner_name};
-use crate::{Error, Result, config::simple_name, query::ident};
+use super::{Schema, live::owner_name, preference_name};
+use crate::{Error, Result, query::ident};
 use std::collections::BTreeSet;
 
 struct ContextIndex {
@@ -14,11 +14,10 @@ impl ContextIndex {
     fn preference(&self) -> Option<String> {
         let (base, suffix) = self.name.rsplit_once('_')?;
         suffix.parse::<u32>().ok()?;
-        let expected = format!("{base}_PREFERENCE");
+        let expected = preference_name(base).ok()?.to_ascii_uppercase();
         let mut params = self.parameters.as_deref()?.split_whitespace();
         if params.next()?.eq_ignore_ascii_case("datastore")
             && params.next()?.eq_ignore_ascii_case(&expected)
-            && simple_name(&expected).is_ok()
         {
             Some(expected)
         } else {

@@ -125,10 +125,10 @@ mod live {
                 Self::Blob => OracleType::BLOB,
             }
         }
-        fn read(self, stmt: &oracle::Statement, name: &str) -> Result<Value> {
+        fn read(self, stmt: &oracle::Statement, name: &str, stream: bool) -> Result<Value> {
             match self {
                 Self::Clob => read_clob(stmt.bind_value::<_, Option<Clob>>(name)?),
-                Self::Blob => read_blob(stmt.bind_value(name)?),
+                Self::Blob => read_blob(stmt.bind_value(name)?, stream),
                 _ => Ok(Value::from(stmt.bind_value::<_, Option<String>>(name)?)),
             }
         }
@@ -174,18 +174,34 @@ mod live {
                 if let Some(output) = &result {
                     binds.push(output);
                 }
+                let mut blobs = Vec::new();
+                for (i, param) in procedure.args.iter().enumerate() {
+                    if let Value::Blob(stream) = &param.value {
+                        blobs.push((i, stream.bind(self.native())?));
+                    }
+                }
+                let start = binds.len();
                 binds.extend(procedure.args.iter().map(|v| v as &dyn ToSql));
+                for (i, blob) in &blobs {
+                    binds[start + i] = blob;
+                }
                 if procedure.cursor.is_some() {
                     binds.push(&cursor);
                 }
                 stmt.execute(&binds)?;
                 let mut fields = Vec::new();
                 if let Some(kind) = procedure.result {
-                    fields.push(("result".into(), kind.read(&stmt, "result")?));
+                    fields.push((
+                        "result".into(),
+                        kind.read(&stmt, "result", self.config().blob_as_stream)?,
+                    ));
                 }
                 for param in &procedure.args {
                     if let Some(kind) = param.output {
-                        fields.push((param.name.clone(), kind.read(&stmt, &param.name)?));
+                        fields.push((
+                            param.name.clone(),
+                            kind.read(&stmt, &param.name, self.config().blob_as_stream)?,
+                        ));
                     }
                 }
                 let mut rows = Vec::new();

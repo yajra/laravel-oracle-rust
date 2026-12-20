@@ -6,6 +6,7 @@ mod inspection;
 mod live;
 #[cfg(feature = "oci")]
 mod maintenance;
+mod spatial;
 #[cfg(feature = "oci")]
 pub use inspection::{ColumnInfo, ForeignKeyInfo, Generation, IndexInfo};
 #[cfg(feature = "oci")]
@@ -21,6 +22,8 @@ pub use live::{Schema, Sequence};
 pub enum OnDelete {
     Cascade,
     SetNull,
+    Restrict,
+    NoAction,
 }
 
 #[derive(Debug, Clone)]
@@ -30,6 +33,8 @@ enum Kind {
     Primary,
     Foreign(String, Vec<String>),
     FullText,
+    Spatial,
+    Vector,
 }
 
 #[derive(Debug, Clone)]
@@ -136,6 +141,15 @@ impl Blueprint {
     pub fn json(&mut self, name: &str) -> &mut Column {
         self.column(name, Type::Json)
     }
+    pub fn geometry(&mut self, name: &str, srid: u32) -> &mut Column {
+        self.column(name, Type::Geometry(srid))
+    }
+    pub fn geography(&mut self, name: &str) -> &mut Column {
+        self.geometry(name, 4326)
+    }
+    pub fn vector(&mut self, name: &str, dimensions: Option<u16>) -> &mut Column {
+        self.column(name, Type::Vector(dimensions))
+    }
     pub fn timestamps(&mut self) {
         self.column("created_at", Type::Timestamp(Some(0)))
             .nullable();
@@ -166,6 +180,12 @@ impl Blueprint {
     }
     pub fn full_text(&mut self, cols: &[&str]) -> &mut Key {
         self.key(Kind::FullText, cols)
+    }
+    pub fn spatial_index(&mut self, column: &str) -> &mut Key {
+        self.key(Kind::Spatial, &[column])
+    }
+    pub fn vector_index(&mut self, column: &str) -> &mut Key {
+        self.key(Kind::Vector, &[column])
     }
     pub fn foreign(&mut self, cols: &[&str], table: &str, refs: &[&str]) -> &mut Key {
         self.key(
@@ -207,6 +227,20 @@ impl Blueprint {
                 return Err(Error::Invalid("invalid or duplicate column name".into()));
             }
             definitions.push(column.sql(config, None)?);
+            if let Type::Geometry(srid) = column.kind
+                && !keys.iter().any(|key| {
+                    matches!(key.kind, Kind::Spatial)
+                        && key.columns[0].eq_ignore_ascii_case(&column.name)
+                })
+            {
+                after.push(spatial::register(
+                    config,
+                    &self.name,
+                    &column.name,
+                    Some(srid),
+                    None,
+                )?);
+            }
             if let Some(comment) = &column.comment {
                 after.push(format!(
                     "comment on column {table}.{} is {}",
@@ -234,6 +268,8 @@ impl Blueprint {
                 Kind::Unique => "uk",
                 Kind::Index => "index",
                 Kind::FullText => "fulltext",
+                Kind::Spatial => "spatialindex",
+                Kind::Vector => "vectorindex",
             };
             let raw_name = match &key.name {
                 Some(n) => n.to_owned(),
@@ -277,18 +313,47 @@ impl Blueprint {
                     let target = config.table_name(other)?;
                     let refs = column_list(refs);
                     let delete = match key.on_delete {
-                        None => "",
+                        None | Some(OnDelete::Restrict | OnDelete::NoAction) => "",
                         Some(OnDelete::Cascade) => " on delete cascade",
                         Some(OnDelete::SetNull) => " on delete set null",
                     };
                     definitions.push(format!("constraint {name} foreign key ( {cols} ) references {target} ( {refs} ){delete}{modifiers}"));
                 }
+                Kind::Spatial => {
+                    let column = &key.columns[0];
+                    let srid = self.columns.iter().find_map(|c| match c.kind {
+                        Type::Geometry(srid) if c.name.eq_ignore_ascii_case(column) => Some(srid),
+                        _ => None,
+                    });
+                    let index_type = if config.server_version >= Version::V12cR2 {
+                        "mdsys.spatial_index_v2"
+                    } else {
+                        "mdsys.spatial_index"
+                    };
+                    let ddl = format!(
+                        "create index {name} on {table} ({cols}) indextype is {index_type}"
+                    );
+                    after.push(spatial::register(
+                        config,
+                        &self.name,
+                        column,
+                        srid,
+                        Some(&ddl),
+                    )?);
+                }
+                Kind::Vector => {
+                    if config.server_version < Version::V23ai {
+                        return Err(Error::Unsupported(
+                            "Vector indexes require Oracle 23ai or newer.",
+                        ));
+                    }
+                    after.push(format!("create vector index {name} on {table} ( {cols} ) organization neighbor partitions distance cosine"));
+                }
                 Kind::FullText => {
                     let multi = key.columns.len() > 1;
-                    let preference = format!("{raw_name}_preference");
                     let mut options = String::new();
                     if multi {
-                        crate::config::simple_name(&preference)?;
+                        let preference = preference_name(&raw_name)?;
                         after.push(format!("begin ctx_ddl.create_preference({0}, 'MULTI_COLUMN_DATASTORE'); ctx_ddl.set_attribute({0}, 'COLUMNS', {1}); end;", literal(&preference),literal(&cols)));
                         options = format!("datastore {preference} ");
                     }
@@ -338,6 +403,18 @@ impl Blueprint {
         }
         Ok(statements)
     }
+}
+
+// Oracle Text limits preference names to 30 bytes even with long identifiers enabled.
+// Hash the dictionary spelling so discovery after a restart yields the same name.
+fn preference_name(index: &str) -> Result<String> {
+    crate::config::simple_name(index)?;
+    Ok(if index.len() + "_preference".len() <= 30 {
+        format!("{index}_preference")
+    } else {
+        let hash = crc32fast::hash(index.to_ascii_uppercase().as_bytes());
+        format!("{}_{hash:08x}_preference", &index[..10])
+    })
 }
 
 fn column_list(columns: &[String]) -> String {

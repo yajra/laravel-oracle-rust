@@ -115,6 +115,7 @@ impl Schema<'_> {
                 &format!("drop table {} cascade constraints purge", quoted(&table)),
                 &[],
             )?;
+            self.cleanup_spatial_name(None, &table, &[])?;
             self.release_preferences(prefs)?;
         }
         for name in self.0.select::<String>(

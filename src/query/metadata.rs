@@ -56,6 +56,7 @@ impl Query<'_, Connection> {
     pub(crate) fn retrieval_sql(&self) -> Result<Statement> {
         let plan = &self.plan;
         if self.db.config().server_version < Version::V21c
+            || (plan.columns.is_empty() && !plan.distances.is_empty())
             || !plan.simple_table()
             || !plan.json_columns.is_empty()
             || (!plan.columns.is_empty() && plan.columns.iter().all(|c| c.contains("->")))

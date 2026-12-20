@@ -9,6 +9,8 @@ pub enum Value {
     Float(f64),
     Text(String),
     Bytes(Vec<u8>),
+    #[cfg(feature = "oci")]
+    Blob(crate::BlobStream),
     /// A serialized JSON value for JSON_TRANSFORM (FORMAT JSON).
     Json(String),
     /// Force CLOB binding even for short input.
@@ -219,6 +221,8 @@ impl serde::Serialize for Value {
             Self::Integer(n) => serializer.serialize_i64(*n),
             Self::Float(n) => serializer.serialize_f64(*n),
             Self::Bytes(bytes) => serializer.serialize_bytes(bytes),
+            #[cfg(feature = "oci")]
+            Self::Blob(_) => serializer.serialize_str("[LOB]"),
             Self::Text(s) | Self::Clob(s) | Self::Json(s) => serializer.serialize_str(s),
         }
     }

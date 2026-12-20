@@ -18,6 +18,10 @@
 //! # Ok::<(), laravel_oracle::Error>(())
 //! ```
 
+#[cfg(feature = "oci")]
+mod blob;
+#[cfg(feature = "oci")]
+pub use blob::BlobStream;
 mod config;
 mod error;
 mod plsql;

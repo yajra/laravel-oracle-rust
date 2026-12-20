@@ -1200,3 +1200,114 @@ fn plsql_text_outputs_support_large_out_and_in_out_buffers() -> Result<()> {
     assert_eq!(row.get::<Option<String>>("missing")?, None);
     Ok(())
 }
+
+#[test]
+#[ignore = "requires Oracle Spatial"]
+fn spatial_registration_survives_later_index_and_failed_drop() -> Result<()> {
+    let db = config()?.connect()?;
+    let schema = db.schema();
+    let table = Table::new(&db, |t| {
+        t.id();
+        t.geography("location").nullable();
+        t.geometry("point", 0).nullable();
+    })?;
+    let name = table.1.to_uppercase();
+    let metadata = || {
+        db.select::<(String,Option<u32>)>(
+        "select column_name,srid from mdsys.user_sdo_geom_metadata where table_name=:1 order by column_name",
+        &[name.clone().into()])
+    };
+    let expected = [("LOCATION".into(), Some(4326)), ("POINT".into(), None)];
+    assert_eq!(metadata()?, expected);
+    let idx = unique_name("spatial");
+    schema.table(&table.1, |t| {
+        t.spatial_index("location").name(&idx);
+    })?;
+    schema.drop_index(&idx)?;
+    assert!(
+        schema
+            .drop_columns(&table.1, &["point", "missing"])
+            .is_err()
+    );
+    assert_eq!(metadata()?, expected);
+    schema.drop_columns(&table.1, &["point"])?;
+    assert_eq!(metadata()?, &expected[..1]);
+    drop(table);
+    assert!(metadata()?.is_empty());
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Oracle 23ai or newer"]
+fn vector_index_and_cosine_similarity() -> Result<()> {
+    let cfg = config()?;
+    if cfg.server_version < Version::V23ai {
+        return Ok(());
+    }
+    let db = cfg.connect()?;
+    let idx = unique_name("vec");
+    let table = Table::new(&db, |t| {
+        t.id();
+        t.vector("embedding", Some(3));
+        t.vector_index("embedding").name(&idx);
+    })?;
+    for value in ["[1,0,0]", "[0,1,0]"] {
+        db.execute(
+            &format!("insert into {} (embedding) values (to_vector(:1))", table.1),
+            &[value.into()],
+        )?;
+    }
+    let v = &[1., 0., 0.];
+    let hits = db
+        .table(&table.1)
+        .select(["id"])
+        .select_vector_distance("embedding", v, "distance")
+        .where_vector_similar_to("embedding", v, 0.9)
+        .get::<(i64, f64)>()?;
+    assert_eq!(hits, [(1, 0.)]);
+    db.schema().drop_index(&idx)
+}
+
+#[test]
+#[ignore = "requires Oracle test credentials"]
+fn blob_streams_round_trip_through_returning_and_nullable_batches() -> Result<()> {
+    use laravel_oracle::BlobStream;
+    use std::io::{Read, Seek};
+    let mut cfg = config()?;
+    cfg.blob_as_stream = true;
+    let db = cfg.connect()?;
+    let table = Table::new(&db, |t| {
+        t.id();
+        t.binary("payload").nullable();
+    })?;
+    let q = db.table(&table.1);
+    let bytes = [0, 255, 42, 0].repeat(300_000);
+    let stream = BlobStream::new(bytes.as_slice())?;
+    let id = q.insert_get_id(values!["payload"=>stream.clone()])?;
+    let mut rows = [
+        values!["id"=>id+1,"payload"=>Value::Null],
+        values!["id"=>id+2,"payload"=>stream.clone()],
+    ];
+    q.insert_many(&rows)?;
+    rows[0][1].1 = BlobStream::new(&b"abc"[..])?.into();
+    rows[1][1].1 = Value::Null;
+    q.upsert(&rows, &["id"], &["payload"])?;
+    let mut data = q.order_by("id").pluck::<Option<BlobStream>>("payload")?;
+    assert!(data.pop().unwrap().is_none());
+    let mut short = Vec::new();
+    data.pop()
+        .unwrap()
+        .unwrap()
+        .read_to_end(&mut short)
+        .unwrap();
+    assert_eq!(short, b"abc");
+    let mut blob = data.pop().unwrap().unwrap();
+    let mut result = Vec::new();
+    blob.read_to_end(&mut result).unwrap();
+    assert!(result == bytes);
+    blob.rewind().unwrap();
+    let mut prefix = [0; 4];
+    blob.read_exact(&mut prefix).unwrap();
+    assert_eq!(&prefix, &bytes[..4]);
+    Ok(())
+}

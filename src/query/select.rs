@@ -2,7 +2,7 @@ use super::{
     Compiler, Error, OracleConfig, Order, Predicate, Query, Result, Statement, expression::alias,
     ident,
 };
-use crate::Version;
+use crate::{Version, col};
 use std::collections::{BTreeSet, HashMap};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -77,6 +77,7 @@ fn column_table(column: &str) -> Option<&str> {
 pub(super) struct Select {
     pub table: String,
     pub columns: Vec<String>,
+    pub(super) distances: Vec<(String, Vec<f64>, String)>,
     pub(super) json_columns: Vec<String>,
     pub filters: Vec<Predicate>,
     pub distinct: bool,
@@ -118,6 +119,9 @@ impl Select {
         for column in self.columns.iter().chain(&self.groups) {
             outer(alias(column).0);
         }
+        for (column, _, _) in &self.distances {
+            outer(column);
+        }
         for predicate in self.filters.iter().chain(&self.havings) {
             predicate.visit_columns(&mut outer);
         }
@@ -125,7 +129,7 @@ impl Select {
             join.visit_columns(&mut outer);
         }
         for order in &self.orders {
-            if let Order::By(column, _) = order {
+            if let Order::By(column, _) | Order::VectorDistance(column, _) = order {
                 outer(&column.0);
             }
         }
@@ -221,6 +225,7 @@ impl Select {
 impl<D: AsRef<OracleConfig>> Query<'_, D> {
     pub fn select(mut self, columns: impl IntoIterator<Item = impl Into<String>>) -> Self {
         self.plan.json_columns.clear();
+        self.plan.distances.clear();
         self.plan.columns = columns.into_iter().map(Into::into).collect();
         self
     }
@@ -229,6 +234,29 @@ impl<D: AsRef<OracleConfig>> Query<'_, D> {
         self.plan.columns.push(column.to_owned());
         self.plan.json_columns.push(alias(column).0.to_owned());
         self
+    }
+    /// Append an aliased cosine distance to the select list.
+    pub fn select_vector_distance(mut self, column: &str, vector: &[f64], alias: &str) -> Self {
+        self.plan
+            .distances
+            .push((column.into(), vector.into(), alias.into()));
+        self
+    }
+    pub fn order_by_vector_distance(self, column: &str, vector: &[f64]) -> Self {
+        self.order_by(Order::VectorDistance(col(column), vector.into()))
+    }
+    pub fn where_vector_distance_less_than(
+        self,
+        column: &str,
+        vector: &[f64],
+        distance: f64,
+    ) -> Self {
+        self.filter(col(column).vector_distance_less_than(vector, distance))
+    }
+    /// Filter by minimum cosine similarity, nearest matches first.
+    pub fn where_vector_similar_to(self, column: &str, vector: &[f64], similarity: f64) -> Self {
+        self.where_vector_distance_less_than(column, vector, 1.0 - similarity)
+            .order_by_vector_distance(column, vector)
     }
     pub fn distinct(mut self) -> Self {
         self.plan.distinct = true;
@@ -433,7 +461,7 @@ impl<D: AsRef<OracleConfig>> Query<'_, D> {
         } else if (self.db.as_ref().server_version < Version::V12c || self.plan.lock.is_some())
             && (self.plan.limit.is_some() || self.plan.offset.is_some())
             && !(self.plan.limit == Some(1) && self.plan.offset.is_none())
-            && legacy_columns(&self.plan.columns) == "t2.*"
+            && legacy_columns(&self.plan) == "t2.*"
         {
             Some("rn")
         } else {
@@ -497,7 +525,7 @@ impl Compiler<'_> {
         Ok(sql)
     }
 
-    fn order(&self, q: &Select) -> Result<String> {
+    fn order(&mut self, q: &Select) -> Result<String> {
         if q.orders.is_empty() {
             return Ok(String::new());
         }
@@ -510,17 +538,22 @@ impl Compiler<'_> {
                     self.column(&col.0)?,
                     if *desc { "desc" } else { "asc" }
                 )),
+                Order::VectorDistance(column, vector) => {
+                    let field = self.column(&column.0)?;
+                    Ok(format!("{} asc", self.vector_distance(&field, vector)?))
+                }
                 Order::Random => Ok("DBMS_RANDOM.RANDOM".to_owned()),
             })
             .collect::<Result<Vec<_>>>()?;
         Ok(format!(" order by {}", orders.join(", ")))
     }
 
-    fn projection(&self, q: &Select) -> Result<String> {
-        if q.columns.is_empty() {
+    fn projection(&mut self, q: &Select) -> Result<String> {
+        if q.columns.is_empty() && q.distances.is_empty() {
             return Ok("*".to_owned());
         }
-        q.columns
+        let mut fields = q
+            .columns
             .iter()
             .map(|name| {
                 let (name, alias) = alias(name);
@@ -542,8 +575,16 @@ impl Compiler<'_> {
                 }
                 Ok(field)
             })
-            .collect::<Result<Vec<_>>>()
-            .map(|cols| cols.join(", "))
+            .collect::<Result<Vec<_>>>()?;
+        for (column, vector, label) in &q.distances {
+            let field = self.column(column)?;
+            fields.push(format!(
+                "{} as {}",
+                self.vector_distance(&field, vector)?,
+                ident(label)
+            ));
+        }
+        Ok(fields.join(", "))
     }
 
     pub(super) fn select(&mut self, q: &Select) -> Result<String> {
@@ -571,7 +612,6 @@ impl Compiler<'_> {
             Some(sql) => sql.to_owned(),
             None => self.projection(q)?,
         };
-        let mut order = self.order(q)?;
         if let Some((_, column)) = &q.group_limit {
             if !q.unions.is_empty() || q.lock.is_some() {
                 return Err(Error::Invalid(
@@ -582,6 +622,7 @@ impl Compiler<'_> {
                 let name = q.table.split_whitespace().next_back().unwrap_or_default();
                 projection = self.column(&format!("{name}.*"))?;
             }
+            let mut order = self.order(q)?;
             if order.is_empty() {
                 order = " order by null".into();
             }
@@ -589,7 +630,6 @@ impl Compiler<'_> {
                 ", row_number() over (partition by {}{order}) as \"LARAVEL_ROW\"",
                 self.column(column)?
             ));
-            order.clear();
         }
         sql.push_str(&format!("{projection} from {}", self.source(q)?));
         sql.push_str(&self.joins(q)?);
@@ -610,7 +650,9 @@ impl Compiler<'_> {
                 sql.push_str(&format!(" {op} ({})", self.select(other)?));
             }
         }
-        sql.push_str(&order);
+        if q.group_limit.is_none() {
+            sql.push_str(&self.order(q)?);
+        }
         let offset = q.offset.unwrap_or_default();
         if let Some((limit, _)) = q.group_limit {
             let end = checked_end(offset, limit)?;
@@ -635,7 +677,7 @@ impl Compiler<'_> {
                 };
                 sql = format!(
                     "select {} from ( select rownum AS \"rn\", t1.* from ({sql}) t1 ) t2 where t2.\"rn\" {constraint}",
-                    legacy_columns(&q.columns)
+                    legacy_columns(q)
                 );
             }
         }
@@ -658,12 +700,12 @@ fn checked_end(offset: u64, count: u64) -> Result<u64> {
         .ok_or_else(|| Error::Invalid("pagination overflow".into()))
 }
 
-fn legacy_columns(columns: &[String]) -> String {
-    if columns.is_empty() {
+fn legacy_columns(q: &Select) -> String {
+    if q.columns.is_empty() && q.distances.is_empty() {
         return "t2.*".into();
     }
     let mut names = Vec::new();
-    for column in columns {
+    for column in &q.columns {
         let (name, alias) = alias(column);
         if name.contains('*') || (name.contains("->") && alias.is_none()) {
             return "t2.*".into();
@@ -671,5 +713,10 @@ fn legacy_columns(columns: &[String]) -> String {
         let name = alias.unwrap_or_else(|| name.rsplit('.').next().unwrap_or(name));
         names.push(format!("t2.{}", ident(name)));
     }
+    names.extend(
+        q.distances
+            .iter()
+            .map(|(_, _, label)| format!("t2.{}", ident(label))),
+    );
     names.join(", ")
 }

@@ -28,7 +28,7 @@ impl ToSql for Value {
         Ok(match self {
             Self::Null => OracleType::Varchar2(1),
             Self::Integer(_) | Self::Float(_) | Self::Bool(_) => OracleType::Number(0, 0),
-            Self::Bytes(_) => OracleType::BLOB,
+            Self::Bytes(_) | Self::Blob(_) => OracleType::BLOB,
             Self::Clob(_) => OracleType::CLOB,
             Self::Text(v) | Self::Json(v) if v.len() >= crate::value::CLOB_THRESHOLD => {
                 OracleType::CLOB
@@ -43,13 +43,32 @@ impl ToSql for Value {
             Self::Bool(b) => i32::from(*b).to_sql(val),
             Self::Float(n) => n.to_sql(val),
             Self::Bytes(v) => v.to_sql(val),
+            Self::Blob(_) => Err(oracle::Error::new(
+                oracle::ErrorKind::InvalidOperation,
+                "bind BLOB streams through laravel_oracle::Connection",
+            )),
             Self::Text(s) | Self::Clob(s) | Self::Json(s) => s.to_sql(val),
         }
     }
 }
 
-pub(crate) fn params(values: &[Value]) -> Vec<&dyn ToSql> {
-    values.iter().map(|v| v as &dyn ToSql).collect()
+// Keep temporary locators alive until OCI has finished with every bind.
+pub(crate) struct Params<'a> {
+    values: &'a [Value],
+    blobs: Vec<(usize, Blob)>,
+}
+impl Params<'_> {
+    fn refs(&self) -> Vec<&dyn ToSql> {
+        let mut params = self
+            .values
+            .iter()
+            .map(|v| v as &dyn ToSql)
+            .collect::<Vec<_>>();
+        for (i, blob) in &self.blobs {
+            params[*i] = blob;
+        }
+        params
+    }
 }
 
 // Reading the whole locator handles empty BLOBs and avoids splitting UTF-16 surrogate pairs.
@@ -63,8 +82,12 @@ fn read_lob(mut lob: impl Read) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-pub(crate) fn read_blob(lob: Option<Blob>) -> Result<Value> {
-    lob.map(read_lob).transpose().map(Value::from)
+pub(crate) fn read_blob(lob: Option<Blob>, stream: bool) -> Result<Value> {
+    if stream {
+        lob.map(crate::BlobStream::new).transpose().map(Value::from)
+    } else {
+        lob.map(read_lob).transpose().map(Value::from)
+    }
 }
 
 pub(crate) fn read_clob(lob: Option<impl Read>) -> Result<Value> {
@@ -83,7 +106,7 @@ impl Connection {
             let value = match info.oracle_type() {
                 OracleType::CLOB => read_clob(row.get::<_, Option<Clob>>(index)?)?,
                 OracleType::NCLOB => read_clob(row.get::<_, Option<Nclob>>(index)?)?,
-                OracleType::BLOB => read_blob(row.get(index)?)?,
+                OracleType::BLOB => read_blob(row.get(index)?, self.config.blob_as_stream)?,
                 OracleType::Raw(_) | OracleType::LongRaw => {
                     Value::from(row.get::<_, Option<Vec<u8>>>(index)?)
                 }
@@ -233,6 +256,16 @@ impl Connection {
         self.set_session_vars(&[("NLS_COMP", "BINARY"), ("NLS_SORT", "BINARY")])
     }
 
+    fn params<'a>(&self, values: &'a [Value]) -> Result<Params<'a>> {
+        let mut blobs = Vec::new();
+        for (i, value) in values.iter().enumerate() {
+            if let Value::Blob(stream) = value {
+                blobs.push((i, stream.bind(&self.raw)?));
+            }
+        }
+        Ok(Params { values, blobs })
+    }
+
     fn query_rows(
         &self,
         sql: &str,
@@ -254,7 +287,7 @@ impl Connection {
             .statement(sql)
             .lob_locator()
             .build()?
-            .into_result_set(&params(values))?)
+            .into_result_set(&self.params(values)?.refs())?)
     }
 
     /// Native Oracle placeholders are positional (:1, :2, ...).
@@ -294,7 +327,7 @@ impl Connection {
         }
         self.write(|| {
             let mut stmt = self.raw.statement(sql).lob_locator().build()?;
-            stmt.execute(&params(values))?;
+            stmt.execute(&self.params(values)?.refs())?;
             Ok(stmt.row_count()?)
         })
     }
@@ -360,7 +393,8 @@ impl Connection {
 
     fn returning(&self, sql: Statement) -> Result<i64> {
         self.write(|| {
-            let mut binds = params(&sql.bindings);
+            let params = self.params(&sql.bindings)?;
+            let mut binds = params.refs();
             let out = OracleType::Number(19, 0);
             binds.push(&out);
             let mut stmt = self.raw.statement(&sql.sql).lob_locator().build()?;
@@ -400,7 +434,10 @@ impl Query<'_, Connection> {
     }
     pub fn exists(&self) -> Result<bool> {
         let sql = self.exists_sql()?;
-        let matched: i32 = self.db.raw.query_row_as(&sql.sql, &params(&sql.bindings))?;
+        let matched: i32 = self
+            .db
+            .raw
+            .query_row_as(&sql.sql, &self.db.params(&sql.bindings)?.refs())?;
         Ok(matched == 1)
     }
     pub fn pluck<T: FromRow>(&self, column: &str) -> Result<Vec<T>> {
@@ -411,11 +448,17 @@ impl Query<'_, Connection> {
     }
     pub fn count(&self) -> Result<u64> {
         let sql = self.count_sql()?;
-        Ok(self.db.raw.query_row_as(&sql.sql, &params(&sql.bindings))?)
+        Ok(self
+            .db
+            .raw
+            .query_row_as(&sql.sql, &self.db.params(&sql.bindings)?.refs())?)
     }
     pub fn aggregate<T: Decode>(&self, function: Aggregate, column: &str) -> Result<T> {
         let sql = self.aggregate_sql(function, column)?;
-        let row = self.db.raw.query_row(&sql.sql, &params(&sql.bindings))?;
+        let row = self
+            .db
+            .raw
+            .query_row(&sql.sql, &self.db.params(&sql.bindings)?.refs())?;
         self.db.decode_row(row)?.at(0)
     }
     pub fn min<T: Decode>(&self, column: &str) -> Result<Option<T>> {

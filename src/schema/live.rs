@@ -175,7 +175,8 @@ impl Schema<'_> {
             .map(|c| ident(c))
             .collect::<Vec<_>>()
             .join(", ");
-        self.alter(table, &format!("drop ( {cols} )"))
+        self.alter(table, &format!("drop ( {cols} )"))?;
+        self.cleanup_spatial(table, columns)
     }
     pub fn drop_constraint(&self, table: &str, name: &str) -> Result<()> {
         self.alter(table, &format!("drop constraint {}", ident(name)))
@@ -229,11 +230,9 @@ impl Schema<'_> {
 
     fn drop_inner(&self, table: &str, if_exists: bool) -> Result<()> {
         let config = self.0.config();
-        let sql = if if_exists {
-            config.drop_if_exists_sql(table)?
-        } else {
-            format!("drop table {}", config.table_name(table)?)
-        };
+        // Keep the real DDL outcome. DROP IF EXISTS also succeeds for a missing
+        // table, in which case we must leave any pre-existing metadata alone.
+        let sql = format!("drop table {}", config.table_name(table)?);
         // Restrict cleanup to the matching generated trigger's sequence. A similarly named
         // standalone sequence is not evidence that this table owns it.
         let linked = self.0.select::<(String,String,String)>(
@@ -245,7 +244,13 @@ impl Schema<'_> {
                and k.constraint_type='P' and c.position=1 and d.referenced_type='SEQUENCE' and d.referenced_owner=k.owner",
              &owner_name(self.0,table)?)?;
         let prefs = self.text_preferences(table)?;
-        self.0.execute(&sql, &[])?;
+        if let Err(error) = self.0.execute(&sql, &[]) {
+            if if_exists && matches!(error.code(), Some(942 | 972)) {
+                return Ok(());
+            }
+            return Err(error);
+        }
+        self.cleanup_spatial(table, &[])?;
         self.release_preferences(prefs)?;
         for (column, trigger, sequence) in linked {
             let seq = config.auto_name(table, &column, "seq")?;
