@@ -3,7 +3,7 @@ mod expression;
 #[cfg(feature = "oci")]
 mod metadata;
 #[cfg(feature = "oci")]
-pub(crate) use metadata::JsonColumns;
+pub(crate) use metadata::ColumnCache;
 mod select;
 mod write;
 

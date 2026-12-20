@@ -134,7 +134,7 @@ pub struct Connection {
     depth: Cell<u32>,
     formats: RefCell<crate::temporal::Formats>,
     refresh_statements: Cell<bool>,
-    pub(crate) json_columns: RefCell<crate::query::JsonColumns>,
+    pub(crate) column_cache: RefCell<crate::query::ColumnCache>,
 }
 
 impl AsRef<OracleConfig> for Connection {
@@ -186,7 +186,7 @@ impl Connection {
             config,
             depth: Cell::new(0),
             refresh_statements: Cell::new(false),
-            json_columns: RefCell::default(),
+            column_cache: RefCell::default(),
         })
     }
     pub fn native(&self) -> &oracle::Connection {
@@ -310,9 +310,9 @@ impl Connection {
         Ok(())
     }
 
-    /// Refresh JSON metadata and OCI result columns after DDL on another session or through `native()`.
+    /// Refresh native column metadata and OCI result columns after DDL on another session or through `native()`.
     pub fn clear_metadata_cache(&self) {
-        self.json_columns.borrow_mut().clear();
+        self.column_cache.borrow_mut().clear();
         self.refresh_statements.set(true);
     }
 

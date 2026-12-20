@@ -211,6 +211,37 @@ fn truncate_cascade_is_available_from_12c() -> Result<()> {
 }
 
 #[test]
+fn vector_projection_preserves_labels_and_resets_with_select() -> Result<()> {
+    let db = OracleConfig {
+        server_version: Version::V23ai,
+        ..Default::default()
+    };
+    let docs = db
+        .table("docs as d")
+        .select(["d.id"])
+        .add_vector("d.embedding as features")
+        .add_json("d.metadata");
+    let sql = docs.to_sql()?.sql;
+    assert!(sql.contains(r#"vector_serialize("D"."EMBEDDING" returning clob) as "FEATURES""#));
+    assert!(sql.contains(r#"json_serialize("D"."METADATA" returning clob) as "METADATA""#));
+    assert!(
+        !docs
+            .select(["d.embedding"])
+            .to_sql()?
+            .sql
+            .contains("serialize")
+    );
+    assert!(
+        OracleConfig::default()
+            .table("docs")
+            .add_vector("embedding")
+            .to_sql()
+            .is_err()
+    );
+    Ok(())
+}
+
+#[test]
 fn vector_binds_follow_sql_order_and_respect_version() -> Result<()> {
     let db = OracleConfig {
         server_version: Version::V23ai,

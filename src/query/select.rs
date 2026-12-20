@@ -73,12 +73,18 @@ fn column_table(column: &str) -> Option<&str> {
     table.rsplit('.').next()
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(super) enum NativeType {
+    Json,
+    Vector,
+}
+
 #[derive(Clone, Debug, Default)]
 pub(super) struct Select {
     pub table: String,
     pub columns: Vec<String>,
     pub(super) distances: Vec<(String, Vec<f64>, String)>,
-    pub(super) json_columns: Vec<String>,
+    pub(super) serialize: HashMap<String, NativeType>,
     pub filters: Vec<Predicate>,
     pub distinct: bool,
     joins: Vec<Joining>,
@@ -224,7 +230,7 @@ impl Select {
 
 impl<D: AsRef<OracleConfig>> Query<'_, D> {
     pub fn select(mut self, columns: impl IntoIterator<Item = impl Into<String>>) -> Self {
-        self.plan.json_columns.clear();
+        self.plan.serialize.clear();
         self.plan.distances.clear();
         self.plan.columns = columns.into_iter().map(Into::into).collect();
         self
@@ -232,7 +238,17 @@ impl<D: AsRef<OracleConfig>> Query<'_, D> {
     /// Append a JSON column as text, useful for joined and derived tables.
     pub fn add_json(mut self, column: &str) -> Self {
         self.plan.columns.push(column.to_owned());
-        self.plan.json_columns.push(alias(column).0.to_owned());
+        self.plan
+            .serialize
+            .insert(alias(column).0.to_owned(), NativeType::Json);
+        self
+    }
+    /// Append a VECTOR as text, useful for joined and derived tables.
+    pub fn add_vector(mut self, column: &str) -> Self {
+        self.plan.columns.push(column.to_owned());
+        self.plan
+            .serialize
+            .insert(alias(column).0.to_owned(), NativeType::Vector);
         self
     }
     /// Append an aliased cosine distance to the select list.
@@ -558,15 +574,24 @@ impl Compiler<'_> {
             .map(|name| {
                 let (name, alias) = alias(name);
                 let mut field = self.column(name)?;
-                if q.json_columns.iter().any(|c| c == name) {
-                    if self.config.server_version < Version::V19c {
-                        return Err(Error::Unsupported(
-                            "JSON_SERIALIZE requires Oracle 19c or newer.",
-                        ));
-                    }
+                if let Some(kind) = q.serialize.get(name) {
+                    let function = match kind {
+                        NativeType::Json if self.config.server_version < Version::V19c => {
+                            return Err(Error::Unsupported(
+                                "JSON_SERIALIZE requires Oracle 19c or newer.",
+                            ));
+                        }
+                        NativeType::Vector if self.config.server_version < Version::V23ai => {
+                            return Err(Error::Unsupported(
+                                "VECTOR_SERIALIZE requires Oracle 23ai or newer.",
+                            ));
+                        }
+                        NativeType::Json => "json_serialize",
+                        NativeType::Vector => "vector_serialize",
+                    };
                     let label = alias.unwrap_or_else(|| name.rsplit('.').next().unwrap_or(name));
                     return Ok(format!(
-                        "json_serialize({field} returning clob) as {}",
+                        "{function}({field} returning clob) as {}",
                         ident(label)
                     ));
                 }

@@ -318,7 +318,7 @@ impl<D: AsRef<OracleConfig>> Query<'_, D> {
             let mut sub = self.plan.clone();
             // An outer view interprets ROWID as its own pseudocolumn unless we alias it.
             sub.columns = vec![format!("{}.rowid as laravel_rowid", sub.target_reference())];
-            sub.json_columns.clear();
+            sub.serialize.clear();
             Ok(format!(" where rowid in ({})", c.select(&sub)?))
         } else {
             c.conditions(&self.plan.filters, "where")

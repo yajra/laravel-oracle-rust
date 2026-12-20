@@ -1249,6 +1249,7 @@ fn vector_index_and_cosine_similarity() -> Result<()> {
     let table = Table::new(&db, |t| {
         t.id();
         t.vector("embedding", Some(3));
+        t.json("metadata").nullable();
         t.vector_index("embedding").name(&idx);
     })?;
     for value in ["[1,0,0]", "[0,1,0]"] {
@@ -1258,6 +1259,33 @@ fn vector_index_and_cosine_similarity() -> Result<()> {
         )?;
     }
     let v = &[1., 0., 0.];
+    let docs = db.table(&table.1);
+    let rows = docs.clone().order_by("id").get::<Row>()?;
+    assert_eq!(rows.len(), 2);
+    let embedding = rows[0].get::<String>("embedding")?;
+    let values: Vec<f64> = embedding
+        .trim_matches(['[', ']'])
+        .split(',')
+        .map(|s| s.trim().parse().unwrap())
+        .collect();
+    assert_eq!(values, v);
+    assert_eq!(
+        docs.find::<Row>(1)?.unwrap().get::<String>("embedding")?,
+        embedding
+    );
+    let alias = db
+        .table(&format!("{} as d", table.1))
+        .select(["d.embedding as features"])
+        .find::<Row>(1)?
+        .unwrap();
+    assert_eq!(alias.get::<String>("features")?, embedding);
+    let mixed = docs
+        .select(["embedding"])
+        .add_json("metadata")
+        .find::<Row>(1)?
+        .unwrap();
+    assert_eq!(mixed.get::<String>("embedding")?, embedding);
+    assert_eq!(mixed.get::<Option<String>>("metadata")?, None);
     let hits = db
         .table(&table.1)
         .select(["id"])
