@@ -2,7 +2,7 @@
 
 `laravel-oracle-rust` is a native Rust port of [Laravel OCI8 13.14.1](https://github.com/yajra/laravel-oci8/tree/f9fc97af7110faa20cee942ae3da9823b3a7ac15). It provides Oracle connections, queries, schema changes, stored routines, model persistence, authentication and validation. Applications import the library as `laravel_oracle`.
 
-Register the Oracle [service provider](https://github.com/laravel/rust-framework/blob/v0.4.0/docs/packages.md) and inject `Oracle`. Laravel for Rust 0.4 has a [fixed set of database drivers](https://github.com/laravel/rust-framework/blob/v0.4.0/crates/database/src/db.rs#L99-L108). Setting `DB_CONNECTION=oracle` cannot switch Laravel's built-in `laravel::db`, models, database-backed cache, queue or migration commands to Oracle. Those facilities continue to use their own supported driver.
+Register the Oracle [service provider](https://github.com/laravel/rust-framework/blob/v0.5.0/docs/packages.md) and inject `Oracle`. Laravel for Rust 0.5 has a [fixed set of database drivers](https://github.com/laravel/rust-framework/blob/v0.5.0/crates/database/src/db.rs#L99-L108). Setting `DB_CONNECTION=oracle` cannot switch Laravel's built-in `laravel::db`, models, database-backed cache, queue or migration commands to Oracle. Those facilities continue to use their own supported driver.
 
 ## Run the example
 
@@ -31,14 +31,15 @@ Match the provider to your application's Laravel version. Cargo can install both
 
 | Laravel for Rust | Oracle package | Install |
 | --- | --- | --- |
+| 0.5.x | 0.2.x | `cargo add laravel-oracle-rust@0.2` |
 | 0.4.x | 0.2.x | `cargo add laravel-oracle-rust@0.2` |
 | 0.3.x | 0.1.x | `cargo add laravel-oracle-rust@0.1` |
 
-For Laravel 0.4, use these dependencies in `Cargo.toml`. Keep any existing `laravel-rust` features.
+For Laravel 0.5, use these dependencies in `Cargo.toml`. Keep any existing `laravel-rust` features.
 
 ```toml
 [dependencies]
-laravel-rust = { version = "0.4", default-features = false }
+laravel-rust = { version = "0.5", default-features = false }
 laravel-oracle-rust = "0.2"
 ```
 
